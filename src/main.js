@@ -1,4 +1,8 @@
+import '@fontsource-variable/inter'
 import './style.css'
+import './workspace.css'
+import './editions.css'
+import { isGuest } from './guest.js'
 import { AuthController } from './auth.js'
 import { ThoughtCollector } from './app.js'
 import { auth, setSessionExpiredHandler, setStorageFullHandler, enableMobileRefreshHandlers } from './api.js'
@@ -33,7 +37,10 @@ function showAppView() {
     // comes back — background timers get suspended on mobile. (Auth token
     // refresh is handled inside the Firebase SDK.)
     enableMobileRefreshHandlers()
-    activeApp = new ThoughtCollector(appEl, () => showAuthView())
+    activeApp = new ThoughtCollector(appEl, () => {
+        if (isGuest) window.location.replace(window.location.pathname)
+        else showAuthView()
+    })
 }
 
 function showDocs() {
@@ -49,12 +56,12 @@ function showDocs() {
             <div class="docs-body">
                 <section>
                     <h2>what is this</h2>
-                    <p>a writing app. markdown-native, local-first sync, no electron bloat. an obsidian replacement that lives in your browser.</p>
+                    <p>Write Markdown notes and link them together. Sign in to sync across devices, or continue as a guest to save notes only in this browser. Clearing site data deletes guest notes. Signing in opens a separate notebook.</p>
                 </section>
                 <section>
                     <h2>features</h2>
                     <ul>
-                        <li>full markdown with live preview</li>
+                        <li>Markdown with live preview, tasks, tables and footnotes</li>
                         <li>LaTeX math rendering</li>
                         <li>code syntax highlighting</li>
                         <li>mermaid diagrams</li>
@@ -62,23 +69,23 @@ function showDocs() {
                         <li>wikilinks and backlinks</li>
                         <li>graph view</li>
                         <li>command palette</li>
-                        <li>10+ themes</li>
+                        <li>light and dark themes, plus Typewriter, Gazette, Blueprint and Sketchbook</li>
                         <li>cloud sync</li>
                         <li>obsidian vault import</li>
                     </ul>
                 </section>
                 <section>
                     <h2>obsidian import</h2>
-                    <p>import your entire obsidian vault in one click. hit “Import vault” on the folders page or open the command palette (<code>Ctrl/Cmd + P</code>) and run “Import Obsidian Vault”. pick your vault folder and all Markdown files come in with their folder structure intact. <code>.obsidian</code> and <code>.trash</code> are skipped automatically.</p>
+                    <p>import your entire obsidian vault in one click. hit “Import vault” on the Notes page or open the command palette (<code>Ctrl/Cmd + P</code>) and run “Import Obsidian Vault”. pick your vault folder and all Markdown files come in with their folder structure intact. <code>.obsidian</code> and <code>.trash</code> are skipped automatically.</p>
                     <p style="margin-top: 0.6rem;">imports are one-way snapshots. after import, the browser app syncs your notes through your private cloud vault.</p>
                 </section>
                 <section>
                     <h2>keys</h2>
                     <div class="docs-keys">
                         <div><kbd>Ctrl/Cmd + P</kbd> command palette</div>
-                        <div><kbd>Ctrl/Cmd + O</kbd> quick switcher</div>
+                        <div><kbd>Ctrl/Cmd + O</kbd> search titles, folders and cached text</div>
                         <div><kbd>Ctrl/Cmd + S</kbd> save</div>
-                        <div><kbd>Ctrl/Cmd + E</kbd> toggle edit/preview</div>
+                        <div><kbd>Ctrl/Cmd + K</kbd> insert a link while editing</div>
                         <div><kbd>Ctrl/Cmd + B</kbd> bold</div>
                         <div><kbd>Ctrl/Cmd + I</kbd> italic</div>
                     </div>
@@ -126,7 +133,7 @@ setStorageFullHandler(() => {
 
 function init() {
     // Fast auth check — just look for token in localStorage (no network call)
-    if (auth.isAuthed()) {
+    if (isGuest || auth.isAuthed()) {
         // Show app immediately from local cache, token refresh happens async
         showAppView()
     } else {

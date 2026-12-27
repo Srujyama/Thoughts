@@ -1,0 +1,383 @@
+/* Local faces are fetched only when the browser paints the corresponding style. */
+@font-face {
+    font-family: 'Source Serif';
+    font-weight: 200 900;
+    font-display: swap;
+    src: url('@fontsource-variable/source-serif-4/files/source-serif-4-latin-standard-normal.woff2') format('woff2');
+}
+@font-face {
+    font-family: 'Source Serif';
+    font-weight: 200 900;
+    font-style: italic;
+    font-display: swap;
+    src: url('@fontsource-variable/source-serif-4/files/source-serif-4-latin-standard-italic.woff2') format('woff2');
+}
+@font-face {
+    font-family: 'Barlow Condensed';
+    font-weight: 600;
+    font-display: swap;
+    src: url('@fontsource/barlow-condensed/files/barlow-condensed-latin-600-normal.woff2') format('woff2');
+}
+@font-face {
+    font-family: 'Plex Mono';
+    font-weight: 400;
+    font-display: swap;
+    src: url('@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2') format('woff2');
+}
+@font-face {
+    font-family: 'Patrick Hand';
+    font-display: swap;
+    src: url('@fontsource/patrick-hand/files/patrick-hand-latin-400-normal.woff2') format('woff2');
+}
+@font-face {
+    font-family: Nunito;
+    font-weight: 200 1000;
+    font-display: swap;
+    src: url('@fontsource-variable/nunito/files/nunito-latin-wght-normal.woff2') format('woff2');
+}
+
+/* Share the UI contracts with the original themes, including popovers, dialogs and Markdown. */
+[data-theme="gazette"], [data-theme="blueprint"], [data-theme="sketchbook"] {
+    --nc-bg-void: var(--t-body-bg);
+    --nc-bg-dark: var(--t-card-bg);
+    --nc-bg-mid: var(--rail);
+    --nc-red-dim: var(--rule);
+    --nc-cyan-dim: var(--rule);
+    --nc-cyan: var(--t-accent);
+    --nc-yellow: var(--t-accent);
+    --nc-purple: var(--t-accent);
+    --nc-glow-red: none;
+    --nc-glow-cyan: none;
+    --nc-glow-yellow: none;
+    --t-body-bg-image: none;
+    --t-body-bg-size: auto;
+    --t-header-bg: var(--t-body-bg);
+    --t-header-border: var(--rule);
+    --t-card-border: var(--rule);
+    --t-card-hover-border: var(--t-accent);
+    --t-file-card-border: var(--rule);
+    --t-file-card-hover: var(--t-accent);
+    --t-input-bg: var(--t-card-bg);
+    --t-input-border: var(--rule);
+    --t-input-focus: var(--t-accent);
+    --t-textarea-bg: var(--t-body-bg);
+    --t-textarea-border: var(--rule);
+    --t-textarea-focus: var(--t-accent);
+    --t-btn-border: var(--t-accent);
+    --t-btn-color: var(--t-accent);
+    --t-btn-bg-hover: var(--t-accent);
+    --t-btn-text-hover: var(--t-body-bg);
+    --t-accent2: var(--t-accent);
+    --t-accent3: var(--t-accent);
+    --t-label-color: var(--nc-text-dim);
+    --t-breadcrumb-color: var(--nc-text-dim);
+    --t-preview-h-color: var(--nc-text);
+    --t-preview-h-shadow: none;
+    --t-preview-strong: var(--nc-text);
+    --t-preview-em: var(--t-accent);
+    --t-preview-code-bg: var(--rail);
+    --t-preview-code-color: var(--t-accent);
+    --t-preview-code-border: var(--rule);
+    --t-preview-pre-border: var(--rule);
+    --t-preview-blockquote: var(--t-accent);
+    --t-preview-link: var(--t-accent);
+    --t-preview-marker-ul: var(--t-accent);
+    --t-preview-marker-ol: var(--t-accent);
+    --t-preview-hr: var(--rule);
+    --t-preview-th-bg: var(--rail);
+    --t-preview-th-color: var(--nc-text);
+    --t-preview-td-border: var(--rule);
+    --t-preview-border: var(--rule);
+    --t-preview-bg: var(--t-body-bg);
+    --t-divider-color: var(--rule);
+    --t-mode-toggle-border: var(--rule);
+    --t-mode-btn-active-bg: var(--t-accent);
+    --t-mode-btn-active-color: var(--t-body-bg);
+    --t-hover-surface: var(--rail);
+    --t-active-surface: var(--selected);
+    --t-drop-surface: var(--selected);
+    --t-on-accent: var(--t-body-bg);
+    --t-accent-on-surface: var(--t-accent);
+    --t-danger-on-surface: var(--nc-red);
+    --t-accent2-on-surface: var(--t-accent);
+    --t-link-hover: var(--nc-text);
+    --t-scanlines: 0;
+    --t-noise: 0;
+    --t-clip-input: none;
+    --t-clip-textarea: none;
+    --t-clip-btn: none;
+    font-family: var(--t-font-ui);
+}
+[data-theme="gazette"] {
+    --t-body-bg: #fbf8ef;
+    --t-card-bg: #fffdf6;
+    --nc-text: #26231e;
+    --nc-text-dim: #645c4e;
+    --nc-red: #9e3022;
+    --t-accent: #9e3022;
+    --rail: #f2eee3;
+    --rule: #c7bfae;
+    --selected: #f3e4d8;
+    --t-font-heading: 'Source Serif', Georgia, serif;
+    --t-font-editor: var(--t-font-heading);
+    --t-font-ui: 'Inter Variable', system-ui, sans-serif;
+}
+[data-theme="blueprint"] {
+    --t-body-bg: #102744;
+    --t-card-bg: #163453;
+    --nc-text: #e4f2ff;
+    --nc-text-dim: #abc5e2;
+    --nc-red: #ffab95;
+    --t-accent: #77e2f9;
+    --rail: #0d213b;
+    --rule: #365779;
+    --selected: #1a405e;
+    --t-font-heading: 'Barlow Condensed', sans-serif;
+    --t-font-ui: 'Plex Mono', monospace;
+    --t-font-editor: var(--t-font-ui);
+    color-scheme: dark;
+}
+[data-theme="sketchbook"] {
+    --t-body-bg: #fffef9;
+    --t-card-bg: #fffef9;
+    --nc-text: #223855;
+    --nc-text-dim: #4d647c;
+    --nc-red: #a12f34;
+    --t-accent: #2154a1;
+    --rail: #f0f5f7;
+    --rule: #cbd9df;
+    --selected: #ffedaa;
+    --t-font-ui: Nunito, system-ui, sans-serif;
+    --t-font-heading: 'Patrick Hand', cursive;
+    --t-font-editor: var(--t-font-heading);
+}
+
+html:is([data-theme=gazette],[data-theme=blueprint],[data-theme=sketchbook]) {
+    --quiet: var(--nc-text-dim);
+}
+html:is([data-theme=gazette],[data-theme=blueprint],[data-theme=sketchbook]) :is(.scanlines,.noise-overlay,.btn-glow) { display: none; }
+html:is([data-theme=gazette],[data-theme=blueprint],[data-theme=sketchbook]) .editor-zone :is(.editor-textarea,.editor-preview) {
+    font-family: var(--t-font-editor);
+}
+html:is([data-theme=gazette],[data-theme=blueprint],[data-theme=sketchbook]) .editor-preview :is(h1,h2,h3,h4,h5,h6) {
+    font-family: var(--t-font-heading);
+    text-transform: none;
+}
+html:is([data-theme=gazette],[data-theme=blueprint],[data-theme=sketchbook]) .editor-preview :is(pre,code) { font-family: ui-monospace, monospace; }
+html:is([data-theme=gazette],[data-theme=blueprint],[data-theme=sketchbook]) .wordmark { font-family: var(--t-font-heading); }
+
+/* The theme menu shows the writing faces. Keep selection readable even when
+   the menu and the previewed theme have opposite light/dark settings. */
+.app-header .theme-dropdown {
+    width: 190px; max-height: calc(100dvh - 84px); overflow-y: auto;
+    background: var(--paper); border-color: var(--rule); box-shadow: 0 8px 28px #0002;
+}
+.app-header .theme-dropdown-item { color: var(--ink); min-height: 32px; font: 13px 'Inter Variable', system-ui, sans-serif; }
+.app-header .theme-dropdown-item.active { background: var(--selected); color: var(--accent); }
+.app-header .theme-dropdown-item.active::after { content: '✓'; margin-left: auto; }
+.app-header .theme-dropdown-label { letter-spacing: 0; }
+.theme-dropdown-item[data-theme=typewriter] .theme-dropdown-label { font-family: 'Courier New', monospace; }
+.theme-dropdown-item[data-theme=gazette] .theme-dropdown-label { font: italic 670 17px 'Source Serif', serif; }
+.theme-dropdown-item[data-theme=blueprint] .theme-dropdown-label { font: 600 16px 'Barlow Condensed', sans-serif; text-transform: uppercase; letter-spacing: .06em; }
+.theme-dropdown-item[data-theme=sketchbook] .theme-dropdown-label { font: 19px 'Patrick Hand', cursive; }
+:is(.theme-toggle-swatch,.theme-dropdown-swatch):is([data-theme=gazette],[data-theme=blueprint],[data-theme=sketchbook]) {
+    background: linear-gradient(135deg, var(--t-body-bg) 50%,var(--t-accent) 50%);
+    border: 1px solid #8888;
+}
+
+/* Gazette — a contents page with folio numbers, fine rules and a serif column. */
+html[data-theme=gazette] {
+    .app-shell .app-header { border-bottom: 4px double var(--ink); }
+    .app-shell .wordmark { font-size: 23px; font-style: italic; font-weight: 850; letter-spacing: -1.1px; }
+    .app-shell .app-sidebar { border-right: 1px solid var(--rule); }
+    .sidebar-tools { border-bottom: 1px solid var(--rule); padding-bottom: 12px; }
+    .app-sidebar :is(.sidebar-file-dot,.sidebar-folder,.sidebar-tools button) { border-radius: 0; }
+    .app-sidebar :is(.current,.sidebar-file-dot.active) { background: transparent; box-shadow: inset 3px 0 var(--accent); }
+    .app-sidebar :is(.sidebar-dot-name,.sidebar-name) { font: 500 15px var(--t-font-heading); }
+    .app-sidebar .sidebar-name { font-weight: 670; }
+    .toolbar .section-label { font-size: clamp(36px,4vw,52px); letter-spacing: -.055em; font-weight: 750; line-height: 1.05; }
+    .note-total { font: italic 500 19px var(--t-font-heading); background: none; color: var(--accent); margin-left: 3px; }
+    .library-bar { border-top: 1px solid var(--ink); border-bottom: 3px double var(--ink); }
+    .library-tabs button, .app-sidebar .sidebar-title, .editor-actions .mode-btn {
+        font: 650 11px var(--t-font-ui); text-transform: uppercase; letter-spacing: .085em;
+    }
+    .library-tabs button { padding-block: 12px; border: none; margin: 0; }
+    .note-register { counter-reset: folio; }
+    .note-row { counter-increment: folio; border-bottom-color: var(--rule); }
+    .open-note::before {
+        content: counter(folio, decimal-leading-zero); grid-row: span 2;
+        font: italic 500 15px var(--t-font-heading); color: var(--accent); min-width: 26px;
+    }
+    .open-note .glyph { display: none; }
+    .row-title, .app-main :is(.file-title,.folder-name) { font: 600 21px/1.25 var(--t-font-heading); letter-spacing: -.025em; }
+    .row-folder { font: italic 15px var(--t-font-heading); }
+    .app-shell :is(#new-note,#save-btn,#new-file-btn).cyber-btn, .auth-panel #auth-submit,
+    .modal-box, .modal-box :is(.modal-btn,.modal-input), .editor-zone .mode-btn { border-radius: 0; }
+    .editor-zone .title-input { font-size: 26px; font-weight: 680; letter-spacing: -.04em; }
+    .editor-actions .mode-toggle { border: none; background: none; gap: 2px; }
+    .editor-actions .mode-btn.active { color: var(--accent); background: none; box-shadow: inset 0 -2px var(--accent); }
+    .editor-zone .format-toolbar { background: var(--rail); border-color: var(--rule); }
+    .editor-zone .editor-textarea { font-size: 17px; line-height: 1.75; }
+    .editor-zone .editor-preview { font-size: 18px; line-height: 1.65; }
+    .editor-zone:not([data-mode=split]) :is(.editor-textarea,.editor-preview) { max-width: 740px; }
+    .editor-preview h1 { font-size: 2em; font-weight: 760; line-height: 1.1; letter-spacing: -.05em; padding-bottom: .32em; border-bottom: 1px solid var(--ink); }
+    .editor-preview h2 { font-size: 1.45em; font-style: italic; font-weight: 650; }
+    .editor-preview blockquote { border: 0; padding: .6em 1em; border-block: 1px solid var(--rule); font-style: italic; font-size: 1.1em; }
+    .editor-preview .callout { border-radius: 0; }
+    .editor-zone .editor-footer { border-top: 3px double var(--rule); }
+    @media (max-width: 768px) {
+        .row-title { font-size: 18px; }
+        .row-folder { font-size: 14px; }
+        .editor-zone .title-input { font-size: 22px; }
+        .library-tabs button { font-size: 10px; letter-spacing: .025em; }
+        .app-shell .wordmark { font-size: 19px; }
+    }
+}
+
+/* Blueprint — squared controls, drafting grid and a compact technical index. */
+html[data-theme=blueprint] {
+    --grid: linear-gradient(#8ccaff0b 1px,transparent 1px),linear-gradient(90deg,#8ccaff0b 1px,transparent 1px);
+    .app-shell .app-header { background: var(--rail); border-bottom: 1px solid var(--rule); }
+    .app-shell .wordmark, .toolbar .section-label, .app-sidebar .sidebar-title {
+        font: 600 21px/1.1 var(--t-font-heading); letter-spacing: .055em; text-transform: uppercase;
+    }
+    .wordmark { color: var(--accent); }
+    .toolbar .section-label { font-size: 38px; }
+    .app-sidebar .sidebar-title { font-size: 15px; color: var(--accent); }
+    .app-shell .app-sidebar { border-right: 1px solid var(--rule); }
+    .sidebar-tools button, .app-sidebar :is(.sidebar-folder,.sidebar-file-dot) { font-size: 12px; border-radius: 0; }
+    .sidebar-tools #sidebar-search { border: 1px solid var(--rule); margin-bottom: 9px; }
+    .app-sidebar :is(.current,.sidebar-file-dot.active) { box-shadow: inset 2px 0 var(--accent); }
+    .app-main:not(:has(.editor-zone)), .editor-zone .editor-pane { background-image: var(--grid); background-size: 24px 24px; }
+    .note-total { color: var(--accent); border: 1px solid var(--rule); border-radius: 0; background: var(--rail); }
+    .app-shell .cyber-btn.compact-btn, .app-shell :is(#save-btn,#new-note,#new-file-btn).cyber-btn,
+    .modal-box, .modal-box :is(.modal-btn,.modal-input), .app-shell .mode-toggle, .app-shell .mode-btn { border-radius: 1px; }
+    .app-shell .cyber-btn.compact-btn .btn-text { font-size: 12px; }
+    .app-shell :is(#save-btn,#new-note,#new-file-btn).cyber-btn { clip-path: polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,0 100%); }
+    .library-bar { background: var(--rail); border: 1px solid var(--rule); padding-right: 6px; }
+    .library-tabs { gap: 0; }
+    .library-tabs button { font-size: 12px; padding: 10px 13px; border: 0; border-right: 1px solid var(--rule); margin: 0; }
+    .library-tabs button[aria-pressed=true] { background: var(--selected); box-shadow: inset 0 -2px var(--accent); }
+    .note-row { border: 1px solid var(--rule); border-top: 0; background: var(--paper); }
+    .note-row:hover { background: var(--selected); }
+    .open-note { padding: 11px 13px; }
+    .open-note > .glyph { color: var(--accent); }
+    .row-folder, .row-time { font-size: 11px; }
+    .row-title { font-weight: 400; }
+    .editor-zone .title-input { font-size: 24px; letter-spacing: .01em; color: var(--ink); }
+    .editor-zone .mode-toggle { padding: 0; }
+    .editor-zone .mode-btn.active { background: var(--accent); color: var(--paper); box-shadow: none; }
+    .editor-zone :is(.format-toolbar,.editor-footer) { background: var(--rail); }
+    .editor-zone .format-toolbar .fmt-btn { color: var(--nc-text-dim); border-radius: 0; }
+    .editor-zone .editor-textarea { line-height: 24px; caret-color: var(--accent); }
+    .editor-zone .editor-preview { font-size: 15px; line-height: 1.75; }
+    .editor-preview :is(h1,h2,h3) { font-weight: 600; letter-spacing: .01em; }
+    .editor-preview h1 { font-size: 2.25em; color: var(--accent); }
+    .editor-preview h2 { font-size: 1.65em; }
+    .editor-zone .editor-preview .callout { border-radius: 0; border: 1px dashed var(--accent); }
+    .editor-preview .tag-pill { border-radius: 0; }
+    @media (max-width: 768px) {
+        .app-shell .wordmark { font-size: 17px; }
+        .library-tabs button { font-size: 11px; padding-inline: 6px; }
+        .library-bar { padding: 0; }
+        .open-note { padding: 11px 6px; }
+        .toolbar-actions .cyber-btn .btn-text { font-size: 11px; }
+        .editor-zone .title-input { font-size: 21px; }
+    }
+}
+
+/* Sketchbook — tabbed paper, index cards and blue pen on a ruled page. */
+html[data-theme=sketchbook] {
+    --dots: radial-gradient(#8fabc744 .8px,transparent 1px);
+    .app-shell .wordmark { font-size: 25px; color: var(--accent); font-weight: 400; }
+    .app-shell .app-sidebar { border-right: 1px solid var(--rule); background: #f2f6f8; }
+    .app-sidebar .sidebar-title { font: 21px/1 var(--t-font-heading); color: var(--accent); }
+    .app-sidebar :is(.current,.sidebar-file-dot.active) { border-radius: 5px 12px 6px 9px; color: var(--ink); }
+    .app-sidebar :is(.sidebar-file-dot,.sidebar-folder,.sidebar-tools button) { font-weight: 650; font-size: 14px; }
+    .app-main:not(:has(.editor-zone)) { background-image: var(--dots); background-size: 17px 17px; }
+    .toolbar .section-label { font-size: 43px; font-weight: 400; color: var(--accent); line-height: 1.1; }
+    .note-total { background: #ffedaa; color: var(--ink); border-radius: 50%; font: 19px/1.3 var(--t-font-heading); min-width: 26px; text-align: center; }
+    .app-shell .cyber-btn.compact-btn .btn-text { font-weight: 700; }
+    .app-shell :is(#new-note,#save-btn,#new-file-btn).cyber-btn { border-radius: 20px; box-shadow: 1px 2px 0 #102d5d; }
+    .library-tabs { gap: 5px; }
+    .library-tabs button { background: #e2ebf5; padding: 9px 14px; color: var(--ink); font-weight: 700; border-radius: 10px 10px 0 0; border: 0; }
+    .library-tabs button[aria-pressed=true] { background: #ffea9a; box-shadow: inset 0 -2px #e1b63b; }
+    .note-register:has(.note-row) {
+        display: grid; grid-template-columns: repeat(auto-fill,minmax(min(100%,226px),1fr)); gap: 18px;
+        padding-block: 22px;
+    }
+    .note-row {
+        --strip: #f7dd81;
+        display: block; position: relative; border: 1px solid var(--rule); border-radius: 3px 8px 5px 3px;
+        box-shadow: 0 2px 3px #2339570c, 0 4px 0 -1px #fcfaf2, 0 5px 0 -1px #d3dce4;
+        background: var(--paper); padding: 0;
+    }
+    .note-row:nth-child(4n+2) { --strip: #acd9c5; }
+    .note-row:nth-child(4n+3) { --strip: #f4baae; }
+    .note-row:nth-child(4n) { --strip: #c4c8ee; }
+    .note-row::before { content: ''; position: absolute; top: -4px; left: 16px; width: 49px; height: 11px; background: var(--strip); transform: rotate(-3deg); pointer-events: none; }
+    .note-row:is(:hover,:focus-within) { border-color: var(--accent); }
+    .open-note {
+        display: grid; grid-template-columns: minmax(0,1fr) auto; grid-template-rows: 1fr auto; width: 100%; height: 100%; min-height: 128px;
+        gap: 10px; padding: 18px 15px 12px;
+    }
+    .open-note > .glyph { display: none; }
+    .note-row .row-star { position: absolute; top: 5px; right: 5px; }
+    .row-title {
+        grid-column: 1/-1; align-self: start; margin-right: 30px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+        font: 23px/1.18 var(--t-font-heading); color: var(--accent); white-space: normal; overflow-wrap: anywhere;
+    }
+    .row-folder, .row-time { grid-row: 2; grid-column: auto; width: auto; font: 600 12px var(--t-font-ui); }
+    .row-folder .glyph { display: inline; }
+    .app-main :is(.file-title,.folder-name) { font: 22px var(--t-font-heading); }
+    .editor-zone .title-input { font-size: 28px; color: var(--accent); font-weight: 400; }
+    .editor-zone .mode-toggle { background: #e7edf3; border-radius: 20px; }
+    .editor-zone .mode-btn { border-radius: 18px; font-weight: 700; }
+    .editor-zone .mode-btn.active { background: #ffedaa; }
+    .editor-zone .format-toolbar { background: var(--rail); }
+    .editor-zone .editor-textarea {
+        font-size: 21px; line-height: 31px; padding: 23px 22px 23px 45px;
+        background: linear-gradient(90deg,transparent 31px,#efaba8 31px 32px,transparent 32px),
+                    repeating-linear-gradient(transparent 0 30px,#d9e6f1 30px 31px) 0 20px;
+        background-attachment: local;
+    }
+    .editor-zone .editor-preview { font-size: 21px; line-height: 1.48; }
+    .editor-preview :is(h1,h2,h3) { font-weight: 400; letter-spacing: 0; color: var(--accent); }
+    .editor-preview h1 { font-size: 1.8em; text-decoration: underline #ffdf76 5px; text-underline-offset: 3px; }
+    .editor-preview h2 { font-size: 1.4em; }
+    .editor-preview .callout { border: 0; border-radius: 2px 8px 4px 2px; }
+    @media (max-width:768px) {
+        .app-shell .wordmark { font-size: 21px; }
+        .toolbar .section-label { font-size: 33px; }
+        .library-tabs { gap: 3px; }
+        .library-tabs button { font-size: 12px; padding-inline: 7px; }
+        .editor-zone .title-input { font-size: 23px; }
+        .editor-zone .editor-textarea { padding-left: 32px; background-position: -12px 0, 0 20px; }
+        .open-note { min-height: 105px; }
+    }
+}
+
+/* Short screens keep the native sort picker under a single touch target. */
+.sort-control { display: contents; }
+.sort-control > svg { display: none; }
+@media (max-width: 420px) {
+    html:is([data-theme=gazette],[data-theme=blueprint],[data-theme=sketchbook]) {
+        .library-bar { gap: 2px; }
+        .library-tabs button { white-space: nowrap; }
+        .sort-control { display: grid; place-items: center; position: relative; flex: 0 0 40px; height: 42px; color: var(--quiet); }
+        .sort-control > svg { display: block; }
+        .sort-control:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
+        .sort-control #note-sort { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; font-size: 16px; }
+    }
+}
+@media (max-width: 360px) {
+    html[data-theme=blueprint] {
+        .library-tabs button { padding-inline: 4px; }
+        .toolbar-actions .cyber-btn:not(#new-note,#new-file-btn) { padding-inline: 2px; }
+    }
+    html[data-theme=sketchbook] .library-tabs button { padding-inline: 5px; }
+    html[data-theme=gazette] .library-tabs { gap: 7px; }
+}
+@media (pointer: coarse) {
+    .app-header .theme-dropdown-item { min-height: 44px; }
+}

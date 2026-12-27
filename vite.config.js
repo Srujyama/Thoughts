@@ -8,6 +8,14 @@ export default defineConfig({
         outDir: 'dist',
         emptyOutDir: true,
         sourcemap: false,
+        rollupOptions: {
+            output: {
+                // UI changes shouldn't invalidate the cached Firebase runtime.
+                manualChunks(id) {
+                    if (/node_modules\/(?:@firebase|firebase)\//.test(id)) return 'firebase'
+                },
+            },
+        },
     },
 
     server: {

@@ -2,6 +2,7 @@
 // them against a simulated <textarea>, so the behaviour under test is the
 // shipped code and not a re-implementation of it.
 import fs from 'node:fs'
+import { lineOffsets, lineAt } from '../src/editor-lines.js'
 
 const SRC = new URL('../src/app.js', import.meta.url)
 const src = fs.readFileSync(SRC, 'utf8')
@@ -11,7 +12,7 @@ const NAMES = [
     '_replaceLines', '_parseListLine', '_splitIndent',
     '_indentWidth', '_indentLevels', '_removeOneLevel', '_addOneLevel', '_fenceMask',
     '_caretInFence', '_measureCols', '_canIndentListLine', '_subtreeRange',
-    '_removeIndentCols', '_outsideCode', '_normaliseMath', '_preprocessMarkdown', '_esc',
+    '_removeIndentCols', '_esc',
     '_renumberedText', '_renumberRun',
     '_renumberFollowingRun', '_handleEditorKeydown', '_indentSelection', '_toggleList',
     '_toggleDone', '_normaliseIndentForRender', '_syncCheckboxToEditor',
@@ -226,8 +227,8 @@ T('a dashed spaced break is not one either', 'Enter', '- - -|', '- - -|')
 // These caught three regressions that the unit assertions above could not:
 // the editor produced perfectly reasonable Markdown that `marked` then read as
 // something else entirely.
-const { marked } = await import('../node_modules/marked/lib/marked.esm.js')
-const render = md => marked.parse(ed._normaliseIndentForRender(md), { gfm: true })
+const { parseNote } = await import('../src/markdown.js')
+const render = md => parseNote(ed._normaliseIndentForRender(md), true).html
     .replace(/\n+/g, ' ').trim()
 
 console.log('\n── Rendered output after Enter at the start of an item ──')
@@ -236,8 +237,8 @@ console.log('\n── Rendered output after Enter at the start of an item ──
     const html = render(after)
     ok('a new bullet above a list after prose does not make an H2',
         !html.includes('<h2>'), `editor produced ${JSON.stringify(after)} -> ${html}`)
-    ok('the paragraph survives as a paragraph', html.includes('<p>Some intro</p>'), html)
-    ok('both items are present', (html.match(/<li>/g) || []).length === 2, html)
+    ok('the paragraph survives as a paragraph', /<p[^>]*>Some intro<\/p>/.test(html), html)
+    ok('both items are present', (html.match(/<li(?: [^>]*)?>/g) || []).length === 2, html)
 }
 {
     const after = press('Enter', 'Some intro\n1. |foo').replace('|', '')
@@ -346,16 +347,16 @@ console.log('\n── Tasks written with wider markers ──')
 console.log('\n── Preprocessing leaves code alone ──')
 {
     const md = '# Title\n\n```c\n#include <stdio.h>\nif (a == b) printf("x\\ny");\n```\n\nA #tag and ==mark== in prose.\n'
-    const out = ed._outsideCode(md, t => ed._preprocessMarkdown(ed._normaliseMath(t)))
+    const out = render(md)
     ok('the fenced code comes through verbatim',
-        out.includes('#include <stdio.h>') && out.includes('if (a == b) printf("x\\ny");'), out)
+        out.includes('#include &lt;stdio.h&gt;') && out.includes('if (a == b) printf(&quot;x\\ny&quot;);'), out)
     ok('prose outside the fence is still rewritten',
         out.includes('tag-pill') && out.includes('<mark>mark</mark>'), out)
 }
 {
     const line = 'Use `#define` and `a == b` inline.\n'
-    const out = ed._outsideCode(line, t => ed._preprocessMarkdown(ed._normaliseMath(t)))
-    ok('inline code spans are spared too', out === line, JSON.stringify(out))
+    const out = render(line)
+    ok('inline code spans are spared too', out.includes('<code>#define</code> and <code>a == b</code>'), JSON.stringify(out))
 }
 
 // ── Preview checkbox -> source line mapping ───────────────────
@@ -436,6 +437,20 @@ console.log('\n── Checkbox mapping with a quoted checklist above ──')
     const changed = NOTE.split('\n').findIndex((l, i) => l !== ta.value.split('\n')[i])
     ok('the last checkbox toggles the last task line',
         changed === 3, `rendered=${rendered} changed line ${changed}`)
+}
+
+// Source offsets use the textarea's UTF-16 indices, independent of soft wrapping.
+{
+    const source = '🌊 tide\n\n' + 'word '.repeat(90) + '\n'
+    const starts = lineOffsets(source)
+    ok('empty editor has one source line', lineOffsets('').join() === '0')
+    ok('blank and final lines keep their numbers', starts.join() === [0, 8, 9, source.length].join())
+    ok('a caret before a newline stays on the preceding line',
+        lineAt(starts, 7) === 0 && lineAt(starts, 8) === 1 && lineAt(starts, 9) === 2)
+    ok('soft wrapping does not add source lines',
+        lineAt(starts, source.length - 1) === 2 && lineAt(starts, source.length) === 3)
+    const many = lineOffsets('abc\n'.repeat(600))
+    ok('line jumps cross measurement blocks', [0, 127, 128, 129, 512, 600].every(i => lineAt(many, i * 4) === i))
 }
 
 console.log(`\n${pass} passed, ${fail} failed\n`)

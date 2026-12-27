@@ -8,17 +8,29 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "npm run test && npm run build && npm audit --audit-level=high",
-    "test": "node test/list-editing.test.mjs && node test/move-integrity.test.mjs && node test/contrast-check.mjs"
+    "test": "node test/list-editing.test.mjs && node test/markdown.test.mjs && node test/move-integrity.test.mjs && node test/contrast-check.mjs"
   },
   "engines": {
     "node": ">=20"
   },
   "devDependencies": {
-    "vite": "^7.3.1"
+    "vite": "^7.3.8"
   },
   "dependencies": {
-    "dompurify": "^3.4.14",
-    "firebase": "^12.15.0",
-    "marked": "^18.0.9"
+    "@fontsource-variable/inter": "^6.0.0",
+    "@fontsource-variable/nunito": "^6.0.1",
+    "@fontsource-variable/source-serif-4": "^6.0.1",
+    "@fontsource/barlow-condensed": "^6.0.1",
+    "@fontsource/ibm-plex-mono": "^6.0.1",
+    "@fontsource/patrick-hand": "^6.0.1",
+    "dompurify": "^3.5.2",
+    "firebase": "^13.5.1",
+    "highlight.js": "^11.13.0",
+    "js-yaml": "^5.6.1",
+    "katex": "^0.19.2",
+    "lucide": "^1.96.0",
+    "markdown-it": "^15.2.1",
+    "markdown-it-footnote": "^4.1.0",
+    "markdown-it-mark": "^4.0.0"
   }
 }

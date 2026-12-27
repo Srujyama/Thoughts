@@ -775,6 +775,63 @@ console.log('\n── A queued flush racing a foreground save ──')
 }
 
 // ══ 17. Note bodies stay out of the localStorage meta ══════════
+console.log('\n── Overlapping reads, interrupted writes and recovery ──')
+{
+    await reset()
+    const path = 'main/a.md'
+    seedMeta([{ id: 'f', path: 'main', files: [
+        { id: 'a', title: 'A', path }, { id: 'b', title: 'B', path: 'main/b.md' },
+    ] }])
+    bucket.set('u1/' + path, 'old')
+    const original = api.vaultAPI.readFileResult
+    let reads = 0
+    let resume
+    api.vaultAPI.readFileResult = () => {
+        reads++
+        return new Promise(resolve => { resume = () => resolve({ content: 'old', missing: false }) })
+    }
+    const opening = Promise.all([filesAPI.loadContent('f','a'), filesAPI.loadContent('f','a'), filesAPI.readEmbed(path)])
+    await new Promise(r => setTimeout(r, 5))
+    check('two opens and an embed share one download', reads === 1)
+    await filesAPI.update('f', 'a', { content: 'new' })
+    resume()
+    const [first, second, embed] = await opening
+    check('a delayed download cannot undo a save', first.content === 'new' && second.content === 'new' && embed === 'new')
+    api.vaultAPI.readFileResult = original
+
+    contentCache.set(path, 'stale disk copy')
+    api.syncStatus._set('synced')
+    offlineQueue.enqueue(path, 'rescued')
+    check('the status reflects queued edits', api.syncStatus.get() === 'pending')
+    check('a rescue copy takes priority on a cache hit', (await filesAPI.loadContent('f','a')).content === 'rescued')
+    offlineQueue.enqueue('main/b.md', 'independent')
+    const write = api.vaultAPI.writeFile
+    api.vaultAPI.writeFile = (p, c) => p === path ? Promise.reject(new Error('denied')) : write(p,c)
+    await offlineQueue.flush()
+    check('one failure leaves its entry intact and lets the other note through',
+        obj('main/b.md') === 'independent' && offlineQueue.getPending().join() === path)
+    api.vaultAPI.writeFile = write
+    await api.syncStatus.check()
+    check('reconnection drains the queue before reporting synced', obj(path) === 'rescued' && api.syncStatus.get() === 'synced')
+}
+{
+    await reset()
+    const path = 'main/recovered.md'
+    seedMeta([{ id: 'f', path: 'main', files: [{ id: 'r', title: 'Recovered', path }] }])
+    contentCache.set(path, 'before closing')
+    offlineQueue.enqueue(path, 'last keystrokes')
+    await offlineQueue.flush()
+    check('a restart that replays edits before first open also updates the cache',
+        contentCache.getSync(path)?.content === 'last keystrokes' &&
+        (await filesAPI.loadContent('f', 'r')).content === 'last keystrokes')
+}
+{
+    await reset()
+    seedMeta([{ id: 'f', path: 'main', files: [] }])
+    const [a, b] = await Promise.all([filesAPI.create('f', 'Same', 'first'), filesAPI.create('f', 'Same', 'second')])
+    await offlineQueue.flush()
+    check('simultaneous creates keep both notes', a.path !== b.path && obj(a.path) === 'first' && obj(b.path) === 'second')
+}
 console.log('\n── The persisted meta carries records, not bodies ──')
 {
     await reset()
@@ -791,6 +848,28 @@ console.log('\n── The persisted meta carries records, not bodies ──')
     check('the body is not written to localStorage', !persisted.includes('A BODY WORTH KILOBYTES'),
         persisted.slice(0, 160))
     check('the record itself still is', persisted.includes('main/note.md'))
+}
+
+// A guest URL must isolate the vault even if auth restores a signed-in
+// account in the same browser. This fixture deliberately has no IndexedDB.
+{
+    await reset()
+    seedMeta([{ id: 'private', path: 'main', files: [] }])
+    store.set('nc_pending_saves', JSON.stringify({ 'main/legacy.md': { content: 'private' } }))
+    const before = new Map(store)
+    globalThis.location = { search: '?guest=1' }
+    const guest = await import(pathToFileURL(out).href + '?guest')
+    await guest.cacheReady
+    check('guest mode hides the account and its vault', !guest.auth.isAuthed() &&
+        !guest.auth.getUser() && !guest.foldersAPI.list().length && !guest.offlineQueue.getPending().length)
+    guest.offlineQueue.enqueue('main/guest.md', 'local draft')
+    await guest.syncStatus.check()
+    await guest.auth.logout()
+    check('unavailable browser storage never sends guest edits to Firebase',
+        uploads === 0 && guest.offlineQueue.contains('main/guest.md', 'local draft'))
+    check('guest mode leaves the account and legacy queue untouched',
+        [...before].every(([key, value]) => store.get(key) === value))
+    delete globalThis.location
 }
 
 fs.rmSync(tmp, { recursive: true, force: true })

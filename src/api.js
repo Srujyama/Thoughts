@@ -1,5 +1,5 @@
 // src/api.js
-// All data operations go straight to Firebase — Auth for sessions and Cloud
+// Signed-in data operations go straight to Firebase — Auth for sessions and Cloud
 // Storage for vault files. Security rules enforce access; there is no
 // application server.
 
@@ -12,14 +12,17 @@ import {
     ref, listAll, getMetadata, uploadString, deleteObject,
 } from 'firebase/storage'
 import { fbAuth, storage, authReady, signInWithGoogle } from './firebase.js'
+import { isGuest, guestVault } from './guest.js'
 import { contentCache } from './cache.js'
 
 const USER_KEY = 'nc_user'
 const MAX_NOTE_BYTES = 5 * 1024 * 1024
 
 // Legacy keys from the FastAPI-backend era — clear stale JWTs.
-localStorage.removeItem('nc_token')
-localStorage.removeItem('nc_refresh_token')
+if (!isGuest) {
+    localStorage.removeItem('nc_token')
+    localStorage.removeItem('nc_refresh_token')
+}
 
 // ── Session-expired callback (set by main.js to redirect to login) ──
 let _onSessionExpired = null
@@ -49,7 +52,7 @@ function _storageFull(err) {
 
 // Point the content cache at the right account as soon as we know who it is,
 // so a warm() at boot can only ever surface this user's notes.
-const _cachedUser = (() => {
+const _cachedUser = isGuest ? null : (() => {
     try { return JSON.parse(localStorage.getItem(USER_KEY)) } catch { return null }
 })()
 if (_cachedUser && _cachedUser.user_id) contentCache.setUser(_cachedUser.user_id)
@@ -63,12 +66,14 @@ if (_cachedUser && _cachedUser.user_id) contentCache.setUser(_cachedUser.user_id
 let _lastKnownUid = (_cachedUser && _cachedUser.user_id) || null
 
 function _currentUid() {
+    if (isGuest) return 'guest'
     return _lastKnownUid || auth.getUser()?.user_id || null
 }
 
 // When the SDK finishes restoring the persisted session: if the app thought it
 // was signed in but Firebase says otherwise, the session is gone — kick to login.
 authReady.then(user => {
+    if (isGuest) return
     if (user) {
         _lastKnownUid = user.uid
         contentCache.setUser(user.uid)
@@ -88,8 +93,9 @@ authReady.then(user => {
 // Wait for the restored session and return the signed-in user, or throw.
 // Token refresh is handled inside the SDK — no manual JWT machinery needed.
 async function _requireUser() {
+    if (isGuest) throw new Error('Guest notes are stored only in this browser')
     if (fbAuth.currentUser) return fbAuth.currentUser
-    await authReady
+    await _withTimeout(authReady, 10000, 'Timed out restoring your session')
     if (fbAuth.currentUser) return fbAuth.currentUser
     const err = new Error('Session expired. Please log in again.')
     err.status = 401
@@ -137,9 +143,10 @@ function _storeUser(user) {
 export const auth = {
     // Synchronous hint for instant boot; the SDK restores the real session in
     // the background and the authReady check above corrects any mismatch.
-    isAuthed: () => !!localStorage.getItem(USER_KEY),
+    isAuthed: () => !isGuest && !!localStorage.getItem(USER_KEY),
 
     getUser: () => {
+        if (isGuest) return null
         try { return JSON.parse(localStorage.getItem(USER_KEY)) } catch { return null }
     },
 
@@ -164,11 +171,13 @@ export const auth = {
 
     async logout() {
         _flushMeta()   // land any coalesced meta write under the outgoing user's key
+        if (isGuest) return
         try { await signOut(fbAuth) } catch { /* no-op */ }
         localStorage.removeItem(USER_KEY)
         _lastKnownUid = null
         _resetSyncState()
         contentCache.clear().catch(() => {})
+        contentCache.setUser(null)
     },
 }
 
@@ -200,11 +209,12 @@ function _withTimeout(promise, ms, message = 'Request timed out') {
 // downloads internally, so racing getBytes() against a timer left the original
 // requests alive. Six background prefetches could then keep retrying after the
 // UI had reported a timeout and crowd out the note the user explicitly opened.
-async function _fetchWithTimeout(url, options, ms, message) {
+async function _fetchWithTimeout(url, options, ms, message, consume = res => res) {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), ms)
     try {
-        return await fetch(url, { ...options, signal: controller.signal })
+        // Keep the deadline active through the body, including stalled streams.
+        return await consume(await fetch(url, { ...options, signal: controller.signal }))
     } catch (err) {
         if (err && err.name === 'AbortError') {
             const timeout = new Error(message)
@@ -235,6 +245,7 @@ async function _readViaRest(user, path, forceRefresh = false) {
         { headers: { Authorization: `Firebase ${token}` }, cache: 'no-store' },
         15000,
         `Timed out reading ${path}`,
+        async response => ({ ok: response.ok, status: response.status, body: response.ok ? await response.text() : null }),
     )
 
     // A stale token can survive in a long-running/backgrounded mobile tab.
@@ -246,7 +257,7 @@ async function _readViaRest(user, path, forceRefresh = false) {
         err.status = res.status
         throw err
     }
-    return { content: await res.text(), missing: false }
+    return { content: res.body, missing: false }
 }
 
 // ── Listing the vault ─────────────────────────────────────────
@@ -262,7 +273,7 @@ async function _readViaRest(user, path, forceRefresh = false) {
 let _restListBroken = false
 
 async function _listViaRest(user) {
-    const token = await user.getIdToken()
+    const token = await _withTimeout(user.getIdToken(), 10000, 'Timed out refreshing your session')
     const bucket = storage.app.options.storageBucket
     const endpoint = `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o`
     const prefix = `${user.uid}/`
@@ -274,17 +285,20 @@ async function _listViaRest(user) {
         let url = `${endpoint}?prefix=${encodeURIComponent(prefix)}&maxResults=1000`
         if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`
 
-        const res = await _withTimeout(
-            fetch(url, { headers: { Authorization: `Firebase ${token}` } }),
-            20000,
-            'Timed out listing your vault',
-        )
-        if (!res.ok) {
-            const err = new Error(`Vault list failed (${res.status})`)
-            err.status = res.status
-            throw err
+        const data = await _fetchWithTimeout(url, {
+            headers: { Authorization: `Firebase ${token}` }, cache: 'no-store',
+        }, 15000, 'Timed out listing your vault', async res => {
+            if (!res.ok) {
+                const err = new Error(`Vault list failed (${res.status})`)
+                err.status = res.status
+                throw err
+            }
+            return res.json()
+        })
+        if (!data || typeof data !== 'object' || Array.isArray(data) ||
+            (data.items !== undefined && !Array.isArray(data.items))) {
+            throw new Error('Invalid vault listing')
         }
-        const data = await res.json()
 
         // A non-empty `prefixes` means the backend collapsed subfolders, i.e. it
         // applied a delimiter we didn't ask for — the listing would be missing
@@ -298,7 +312,7 @@ async function _listViaRest(user) {
 
         for (const item of data.items || []) {
             const name = item && item.name
-            if (typeof name !== 'string' || !name.startsWith(prefix)) continue
+            if (typeof name !== 'string' || !name.startsWith(prefix)) throw new Error('Invalid file in vault listing')
             files.push({
                 path: name.slice(prefix.length),
                 // Read defensively: these keys aren't on the wire today, but
@@ -343,6 +357,7 @@ async function _listViaSdk(user) {
 export const vaultAPI = {
     // Returns raw flat list: [{ path, updated_at, size }, ...]
     async listFiles() {
+        if (isGuest) return guestVault.listFiles()
         const user = await _requireUser()
         if (!_restListBroken) {
             try {
@@ -357,6 +372,10 @@ export const vaultAPI = {
                 // would strand the whole session on the ~70-request SDK walk.
                 if (err && (err.code === 'app/list-delimited' || err.status === 400)) {
                     _restListBroken = true
+                } else if (err.code !== 'app/list-truncated') {
+                    // Retrying a network failure with a recursive SDK walk
+                    // delays recovery and competes with foreground reads.
+                    throw err
                 }
             }
         }
@@ -370,6 +389,7 @@ export const vaultAPI = {
     // found" as "empty" is how a transient 404 blanks a real note. The read is
     // bounded by a timeout so a stalled request can't hang the UI forever.
     async readFileResult(path) {
+        if (isGuest) return guestVault.readFileResult(path)
         const user = await _requireUser()
         return _readViaRest(user, path)
     },
@@ -381,13 +401,18 @@ export const vaultAPI = {
     },
 
     async writeFile(path, content) {
-        const user = await _requireUser()
         const bytes = assertNoteSize(content)
+        if (isGuest) {
+            await guestVault.writeFile(path, content)
+            return { path, bytes }
+        }
+        const user = await _requireUser()
         await uploadString(_fileRef(user, path), content, 'raw', { contentType: 'text/markdown' })
         return { path, bytes }
     },
 
     async deleteFile(path) {
+        if (isGuest) return guestVault.deleteFile(path)
         const user = await _requireUser()
         try {
             await deleteObject(_fileRef(user, path))
@@ -453,9 +478,12 @@ function _resetSyncState() {
     _lastSyncAt = 0
     _inFlightReads.clear()   // keyed by path alone: a read started as A must not be handed to B
     _writeSeq.clear()
+    _probe = null
+    _syncStatus = 'checking'
 }
 
 function metaKey() {
+    if (isGuest) return 'nc_guest_meta'
     const uid = _currentUid()
     return uid ? `nc_vault_meta_${uid}` : 'nc_vault_meta_anon'
 }
@@ -489,7 +517,7 @@ function saveMeta(meta) {
 function uid() { return crypto.randomUUID() }
 
 function slug(name) {
-    return name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || uid()
+    return name.trim().normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || uid()
 }
 
 function cleanLabel(value, kind, maxLength = 200) {
@@ -624,7 +652,7 @@ function syncMetaFromCloud(rawFiles, meta, listedAt = Date.now()) {
 // idle-scheduled so they don't compete with the first paint, and afterwards
 // opening any note is a synchronous cache hit instead of a round-trip.
 const PREFETCH_MAX_FILES = 400
-const PREFETCH_CONCURRENCY = 6
+const PREFETCH_CONCURRENCY = 3
 let _prefetchBusy = false
 
 function _onIdle(fn, timeout = 2000) {
@@ -655,47 +683,63 @@ const _writeLocks = new Map()
 
 function _withPathLock(path, fn) {
     const prev = _writeLocks.get(path) || Promise.resolve()
-    const result = prev.then(() => fn(), () => fn())
+    const owner = _currentUid()
+    const result = prev.then(() => {
+        if (owner !== _currentUid()) throw new Error('Account changed')
+        return fn()
+    })
     const tail = result.catch(() => {})
     _writeLocks.set(path, tail)
     tail.then(() => { if (_writeLocks.get(path) === tail) _writeLocks.delete(path) })
     return result
 }
 
-function _prefetchOne(path, skip) {
-    if (contentCache.getSync(path)) return Promise.resolve(false)
-    if (skip && skip.has(path)) return Promise.resolve(false)
+// Foreground opens, embeds, background refreshes and prefetches may share a
+// read. Copy verification and existence probes must always hit Storage.
+function _readNote(path) {
+    const owner = _currentUid()
+    const seq = _writeSeq.get(path)
     const existing = _inFlightReads.get(path)
-    if (existing) return existing
-
-    const seqBefore = _writeSeq.get(path) || 0
-    const p = (async () => {
-        try {
-            const { content, missing } = await vaultAPI.readFileResult(path)
-            if (missing) return false                       // never cache a 404 as an empty note
-            if ((_writeSeq.get(path) || 0) !== seqBefore) return false   // a save won the race
-            contentCache.set(path, content)
-            return true
-        } catch {
-            return false                                    // it'll just load on demand
-        } finally {
-            _inFlightReads.delete(path)
+    if (existing && existing.seq === seq && existing.owner === owner) return existing.promise
+    const request = { owner, seq }
+    request.promise = vaultAPI.readFileResult(path).then(result => {
+        if (owner !== _currentUid()) throw new Error('Account changed')
+        const pending = _loadPending()[path]
+        if (pending) return { content: pending.content, missing: false }
+        if (seq !== _writeSeq.get(path)) {
+            const newer = contentCache.getSync(path)
+            if (newer) return { content: newer.content, missing: false }
+            throw new Error('Note changed while loading. Please reopen it.')
         }
-    })()
-    _inFlightReads.set(path, p)
-    return p
+        return result
+    }).finally(() => {
+        if (_inFlightReads.get(path) === request) _inFlightReads.delete(path)
+    })
+    _inFlightReads.set(path, request)
+    return request.promise
+}
+
+async function _prefetchOne(path, skip) {
+    if (contentCache.getSync(path) || skip?.has(path)) return false
+    try {
+        const { content, missing } = await _readNote(path)
+        if (missing || contentCache.getSync(path)) return false
+        contentCache.set(path, content)
+        return true
+    } catch { return false }
 }
 
 async function _prefetchContents(paths, concurrency = PREFETCH_CONCURRENCY) {
     // Never race a write we already know about: anything queued for upload has
     // local content that is newer than whatever the cloud would hand back.
     const skip = new Set(offlineQueue.getPending())
+    const owner = _currentUid()
     const todo = paths.filter(p => !contentCache.getSync(p) && !skip.has(p))
     if (!todo.length) return 0
     let i = 0
     let done = 0
     const worker = async () => {
-        while (i < todo.length) {
+        while (i < todo.length && owner === _currentUid()) {
             if (await _prefetchOne(todo[i++], skip)) done++
         }
     }
@@ -710,12 +754,14 @@ function _schedulePrefetch(folders) {
     const files = folders.flatMap(f => f.files).filter(f => f.path)
     if (!files.length || files.length > PREFETCH_MAX_FILES) return
     _prefetchBusy = true
+    const owner = _currentUid()
     // Wait for the IndexedDB warm-up before deciding what's missing — otherwise
     // a browser that already has the whole vault cached re-downloads all of it
     // because getSync hasn't been populated yet.
     cacheReady
         .then(() => new Promise(resolve => _onIdle(resolve)))
         .then(() => {
+            if (owner !== _currentUid()) return 0
             const paths = files.map(f => f.path)
             if (!paths.some(p => !contentCache.getSync(p))) return 0
             return _prefetchContents(paths)
@@ -1020,6 +1066,10 @@ async function _freeCloudPath(dir, stem, wanted, selfPath) {
     let candidate = wanted
     for (let n = 2; n < 50; n++) {
         if (candidate === selfPath) return candidate
+        if (loadMeta().folders.some(f => f.files.some(file => file.path === candidate))) {
+            candidate = `${dir}/${stem}-${n}.md`
+            continue
+        }
         const probe = await vaultAPI.readFileResult(candidate)
         if (probe.missing) return candidate
         candidate = `${dir}/${stem}-${n}.md`
@@ -1167,7 +1217,7 @@ export const foldersAPI = {
         // Every visit to the folders view calls this. Bouncing between views
         // shouldn't re-list the vault each time — the 60s poll and the
         // foreground/online handlers cover genuine freshness.
-        if (Date.now() - _lastSyncAt < SYNC_TTL && _syncUid === me) return loadMeta().folders
+        if (_syncStatus === 'synced' && Date.now() - _lastSyncAt < SYNC_TTL && _syncUid === me) return loadMeta().folders
         _syncUid = me
         _syncPromise = (async () => {
             try {
@@ -1186,7 +1236,7 @@ export const foldersAPI = {
                 _schedulePrefetch(meta.folders)
                 return meta.folders
             } finally {
-                _syncPromise = null
+                if (_syncUid === me) _syncPromise = null
             }
         })()
         return _syncPromise
@@ -1217,8 +1267,9 @@ export const foldersAPI = {
         if (!folder) return Promise.resolve(0)
         const paths = folder.files.map(f => f.path).filter(Boolean)
         if (!paths.length) return Promise.resolve(0)
+        const owner = _currentUid()
         return cacheReady
-            .then(() => _prefetchContents(paths, 3))
+            .then(() => owner === _currentUid() ? _prefetchContents(paths, 3) : 0)
             .catch(() => 0)
     },
 
@@ -1228,6 +1279,7 @@ export const foldersAPI = {
     // cold-load traffic, for a "3 days ago" label. Now only the folder actually
     // on screen pays, and only once.
     async backfillTimes(folderId, onDone) {
+        if (isGuest) return
         const meta = loadMeta()
         const folder = meta.folders.find(f => f.id === folderId)
         if (!folder) return
@@ -1250,7 +1302,7 @@ export const foldersAPI = {
         await Promise.all(
             Array.from({ length: Math.min(PREFETCH_CONCURRENCY, unknown.length) }, worker),
         )
-        if (!filled) return
+        if (!filled || meta !== loadMeta()) return
         saveMeta(meta)
         // Without this the labels stay "—" until something else happens to
         // repaint the view.
@@ -1399,6 +1451,19 @@ export const filesAPI = {
         return folder ? folder.files : []
     },
 
+    async readEmbed(path) {
+        const owner = _currentUid()
+        const pending = _loadPending()[path]
+        if (pending) return pending.content
+        const cached = await contentCache.get(path)
+        if (owner !== _currentUid()) throw new Error('Account changed')
+        if (cached) return cached.content
+        const result = await _readNote(path)
+        if (result.missing) throw new Error('Note missing')
+        contentCache.set(path, result.content)
+        return result.content
+    },
+
     // Synchronous cache peek. Fills in `file.content` from the persistent cache
     // if we already have the note, so the editor can render on the same frame
     // as the click instead of showing "Loading file...". Returns true on a hit.
@@ -1407,15 +1472,15 @@ export const filesAPI = {
         const folder = meta.folders.find(f => f.id === folderId)
         if (!folder) return false
         const file = folder.files.find(f => f.id === fileId)
-        if (!file || file.contentLoaded) return !!file?.contentLoaded
-        const hit = contentCache.getSync(file.path)
+        if (!file) return false
+        const hit = _loadPending()[file.path] || contentCache.getSync(file.path)
         if (!hit) return false
         file.content = hit.content
         file.contentLoaded = true
         return true
     },
 
-    // Optimistic: the note exists locally (and in the content cache) the moment
+    // The note exists locally (and in the content cache) the moment
     // this returns, so the editor opens instantly. The upload happens in the
     // background and is queued for retry if it fails.
     async create(folderId, title, content = '') {
@@ -1437,7 +1502,17 @@ export const filesAPI = {
         // or one a pruned record left behind — would be replaced with no error
         // and no trace. That is how an import of "groceries.md" could wipe an
         // existing Groceries note. Ask Storage before claiming the path.
-        path = await _freeCloudPath(folder.path, base, path, null)
+        const dir = folder.path
+        // Two creates may have started with the same view of the vault.
+        // Re-check after the asynchronous probe, before claiming the name.
+        for (let n = 2; ; n++) {
+            path = await _freeCloudPath(dir, base, path, null)
+            if (meta !== loadMeta() || !meta.folders.includes(folder) || folder.path !== dir) {
+                throw new Error('The destination changed. Please try again.')
+            }
+            if (!folder.files.some(f => f.path === path)) break
+            do { path = `${dir}/${base}-${n++}.md` } while (folder.files.some(f => f.path === path))
+        }
 
         const now = new Date().toISOString()
         const file = {
@@ -1467,30 +1542,23 @@ export const filesAPI = {
         const file = folder.files.find(f => f.id === fileId)
         if (!file) throw new Error('File not found')
 
-        // getSync only answers for notes held in memory; a note evicted from
-        // the LRU (or too big to have been warmed) still has its body on disk.
-        const cached = contentCache.getSync(file.path) || await contentCache.get(file.path)
-        if (cached) {
-            file.content = cached.content
+        const owner = _currentUid()
+        const path = file.path
+        const cached = contentCache.getSync(path) || await contentCache.get(path)
+        if (owner !== _currentUid() || file.path !== path) throw new Error('Note changed while loading')
+        // A tab may have closed during a save before IndexedDB committed.
+        // The synchronous rescue copy has priority even on a cache hit.
+        const pending = _loadPending()[path]
+        if (pending || cached) {
+            file.content = (pending || cached).content
             file.contentLoaded = true
-            saveMeta(meta)
-            _revalidate(file, meta, onFresh)
+            if (pending) contentCache.set(path, pending.content)
+            else _revalidate(file, meta, onFresh)
             return file
         }
 
-        // A queued write is by definition newer than anything Storage can hand
-        // back, and the cache entry that held it may since have been evicted.
-        // Reading the cloud here would quietly restore the pre-edit body.
-        const pending = _loadPending()[file.path]
-        if (pending) {
-            file.content = pending.content
-            file.contentLoaded = true
-            contentCache.set(file.path, pending.content)
-            saveMeta(meta)
-            return file
-        }
-
-        const { content: fresh, missing } = await vaultAPI.readFileResult(file.path)
+        const { content: fresh, missing } = await _readNote(path)
+        if (file.path !== path || !folder.files.includes(file)) throw new Error('Note changed while loading')
         if (missing) {
             const err = new Error('This note no longer exists in the cloud')
             err.code = 'app/file-missing'
@@ -1500,8 +1568,7 @@ export const filesAPI = {
         file.contentLoaded = true
         // Don't cache a 404 as an empty note — the object may simply not have
         // propagated yet, and a cached '' would then be served forever.
-        if (!missing) contentCache.set(file.path, fresh)
-        saveMeta(meta)
+        contentCache.set(file.path, fresh)
         return file
     },
 
@@ -1527,7 +1594,11 @@ export const filesAPI = {
         if (content !== undefined) {
             assertNoteSize(content)
             file.content = content
+            file.contentLoaded = true
+            const owner = _currentUid()
             _noteLocalWrite(file.path)      // invalidate any prefetch in flight
+            const seq = _writeSeq.get(file.path)
+            file.updated_at = new Date().toISOString()
             contentCache.set(file.path, content)
             // Queue BEFORE the upload, not only when it fails. A save that is
             // still in flight when the tab closes never reaches its catch, so
@@ -1539,9 +1610,11 @@ export const filesAPI = {
             try {
                 await _withPathLock(file.path, () => vaultAPI.writeFile(file.path, content))
             } catch (err) {
+                if (owner !== _currentUid()) throw err
                 // The entry queued before the upload is the durable copy; make
                 // sure it is still there (a concurrent flush may have drained it).
-                const rescued = _loadPending()[file.path] ? true : offlineQueue.enqueue(file.path, content)
+                if (seq !== _writeSeq.get(file.path)) throw err
+                const rescued = _loadPending()[file.path] || offlineQueue.enqueue(file.path, content)
                 file.updated_at = new Date().toISOString()
                 saveMeta(meta)
                 // Without a queue entry nothing will ever retry this upload, so
@@ -1553,6 +1626,8 @@ export const filesAPI = {
                 }
                 throw err
             }
+            if (owner !== _currentUid()) throw new Error('Account changed')
+            if (seq !== _writeSeq.get(file.path)) return file
             // The upload is confirmed, so the rescue entry has done its job.
             // Drop it only if it is still the body we just wrote: an edit made
             // during the upload must stay queued, or it would be lost.
@@ -1725,8 +1800,10 @@ function _revalidate(file, meta, onFresh) {
     // and the next save would then drop the queue entry that still held it.
     if (_loadPending()[file.path]) return
     const seqBefore = _writeSeq.get(file.path) || 0
-    vaultAPI.readFileResult(file.path)
+    const path = file.path
+    _readNote(path)
         .then(({ content: fresh, missing }) => {
+            if (path !== file.path || meta !== loadMeta()) return
             // The object isn't there (yet). That is not evidence the note is
             // empty — keep what we have rather than blanking it.
             if (missing) return
@@ -1738,7 +1815,6 @@ function _revalidate(file, meta, onFresh) {
             file.content = fresh
             file.contentLoaded = true
             contentCache.set(file.path, fresh)
-            saveMeta(meta)
             if (onFresh) onFresh(file)
         })
         .catch(() => { /* offline — the cached copy stands */ })
@@ -1752,9 +1828,18 @@ let _syncStatus = 'checking'
 let _syncListeners = []
 let _syncCheckTimer = null
 let _syncInitialTimer = null
+let _probe = null
 
 export const syncStatus = {
-    get() { return _syncStatus },
+    get() {
+        if (isGuest) return offlineQueue.getPending().length ? 'pending' : 'local'
+        return (_syncStatus === 'synced' || _syncStatus === 'checking') && offlineQueue.getPending().length ? 'pending' : _syncStatus
+    },
+
+    notify() {
+        const status = syncStatus.get()
+        _syncListeners.forEach(fn => fn(status))
+    },
 
     onChange(fn) {
         _syncListeners.push(fn)
@@ -1764,39 +1849,45 @@ export const syncStatus = {
     _set(status) {
         if (_syncStatus === status) return
         _syncStatus = status
-        _syncListeners.forEach(fn => fn(status))
+        syncStatus.notify()
     },
 
-    async check() {
-        if (!auth.isAuthed()) { syncStatus._set('expired'); return }
-
-        syncStatus._set('checking')
-        let user = fbAuth.currentUser
-        if (!user) user = await authReady
-        if (!user) { syncStatus._set('expired'); return }
-
-        try {
-            // Reachability + session probe: list at most one object from the
-            // user's Storage prefix with a fresh ID token. The SDK refreshes
-            // the token automatically if it's stale.
-            const token = await user.getIdToken()
-            const bucket = storage.app.options.storageBucket
-            const url = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o` +
-                `?prefix=${encodeURIComponent(user.uid + '/')}&maxResults=1`
-            const res = await fetch(url, { headers: { Authorization: `Firebase ${token}` } })
-            if (res.ok) {
-                syncStatus._set('synced')
-                // Connection is back — drain any saves queued while offline
-                if (offlineQueue.getPending().length) offlineQueue.flush().catch(() => {})
+    check() {
+        if (isGuest) return offlineQueue.flush()
+        const owner = _currentUid()
+        if (_probe?.owner === owner) return _probe.promise
+        const probe = { owner }
+        _probe = probe
+        probe.promise = (async () => {
+            const report = status => {
+                if (_probe === probe && owner === _currentUid()) syncStatus._set(status)
             }
-            else if (res.status === 401 || res.status === 403) syncStatus._set('expired')
-            else syncStatus._set('offline')
-        } catch {
-            syncStatus._set('offline')
-        }
+            if (!auth.isAuthed()) return report('expired')
+            try {
+                const user = await _requireUser()
+                const token = await _withTimeout(user.getIdToken(), 10000, 'Session timeout')
+                const bucket = storage.app.options.storageBucket
+                const url = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o` +
+                    `?prefix=${encodeURIComponent(user.uid + '/')}&maxResults=1`
+                const res = await _fetchWithTimeout(url, {
+                    headers: { Authorization: `Firebase ${token}` }, cache: 'no-store',
+                }, 8000, 'Connection timeout')
+                if (!res.ok) return report([401, 403].includes(res.status) ? 'expired' : 'offline')
+                if (owner !== _currentUid()) return
+                if (offlineQueue.getPending().length) await offlineQueue.flush()
+                report('synced')
+            } catch (err) {
+                report(err.status === 401 ? 'expired' : 'offline')
+            }
+        })().finally(() => { if (_probe === probe) _probe = null })
+        return probe.promise
     },
 
     startPolling() {
+        if (isGuest) {
+            offlineQueue.flush().catch(() => {})
+            return
+        }
         // Don't probe on the same tick as boot: the first vault listing is the
         // request that matters and it reports the same information. Hold the
         // probe until the critical path is clear.
@@ -1804,7 +1895,7 @@ export const syncStatus = {
         if (_syncInitialTimer) clearTimeout(_syncInitialTimer)
         _syncInitialTimer = setTimeout(() => {
             _syncInitialTimer = null
-            if (_syncStatus === 'checking') syncStatus.check()
+            if (_syncStatus === 'checking') { syncStatus.check(); return }
             // Replay anything stranded by a previous session.
             if (offlineQueue.getPending().length) offlineQueue.flush().catch(() => {})
         }, 3000)
@@ -1821,11 +1912,13 @@ export const syncStatus = {
 // listFromCloud success/failure
 const _origListFromCloud = foldersAPI.listFromCloud.bind(foldersAPI)
 foldersAPI.listFromCloud = async function () {
+    const owner = _currentUid()
     try {
         const result = await _origListFromCloud()
-        syncStatus._set('synced')
+        if (_currentUid() === owner) syncStatus._set('synced')
         return result
     } catch (err) {
+        if (_currentUid() !== owner) throw err
         if (err.status === 401) syncStatus._set('expired')
         else syncStatus._set('offline')
         throw err
@@ -1838,6 +1931,7 @@ foldersAPI.listFromCloud = async function () {
 const LEGACY_PENDING_SAVES_KEY = 'nc_pending_saves'
 
 function pendingSavesKey() {
+    if (isGuest) return 'nc_guest_pending'
     const uid = _currentUid()
     return uid ? `nc_pending_saves_${uid}` : 'nc_pending_saves_anon'
 }
@@ -1862,8 +1956,10 @@ function _loadPending() {
 }
 
 function _savePending(map) {
-    try { localStorage.setItem(pendingSavesKey(), JSON.stringify(map)); return true }
+    try { localStorage.setItem(pendingSavesKey(), JSON.stringify(map)) }
     catch (err) { _storageFull(err); return false }
+    syncStatus.notify()
+    return true
 }
 
 // True when a queued write names an object this browser no longer has a record
@@ -1885,6 +1981,7 @@ let _flushPromise = null
 export const offlineQueue = {
     // Returns array of pending file paths
     getPending() { return Object.keys(_loadPending()) },
+    contains(path, content) { return _loadPending()[path]?.content === content },
 
     // Queue a write to retry later (keyed by path → last write wins)
     enqueue(path, content) {
@@ -1920,6 +2017,7 @@ export const offlineQueue = {
     // already drained and replaying them over newer content.
     flush() {
         if (_flushPromise) return _flushPromise
+        const owner = _currentUid()
         _flushPromise = (async () => {
             // Yield before touching the queue, so the assignment above lands
             // first. An empty queue runs this body to completion synchronously,
@@ -1930,6 +2028,7 @@ export const offlineQueue = {
             let done = 0
             try {
                 for (const path of Object.keys(_loadPending())) {
+                    if (owner !== _currentUid()) break
                     // Re-read per iteration: an edit saved mid-flush may have
                     // superseded or removed this entry.
                     const entry = _loadPending()[path]
@@ -1952,11 +2051,27 @@ export const offlineQueue = {
                             return true
                         })
                     } catch {
-                        // Still failing — keep it queued and stop trying for now
-                        break
+                        // One rejected note must not starve unrelated edits.
+                        if (!navigator.onLine) break
+                        continue
+                    }
+                    if (!wrote || owner !== _currentUid()) continue
+                    // A page-close recovery copy may be newer than IndexedDB.
+                    // Publish it before removing the queue's read override.
+                    if (!path.endsWith('/.keep') && (_writeSeq.get(path) || 0) === seq &&
+                        offlineQueue.contains(path, entry.content)) {
+                        _noteLocalWrite(path)
+                        contentCache.set(path, entry.content)
+                        for (const folder of loadMeta().folders) {
+                            const note = folder.files.find(f => f.path === path)
+                            if (!note) continue
+                            note.content = entry.content
+                            note.contentLoaded = true
+                            break
+                        }
                     }
                     offlineQueue.dequeueIfUnchanged(path, entry.content)
-                    if (wrote) done++
+                    done++
                 }
             } finally {
                 _flushPromise = null
@@ -1971,6 +2086,7 @@ export const offlineQueue = {
 // queued *before* it's attempted, so closing the tab mid-upload leaves it to be
 // replayed next session rather than losing it; a success dequeues it.
 function backgroundWrite(path, content) {
+    const owner = _currentUid()
     offlineQueue.enqueue(path, content)
     const seq = _writeSeq.get(path) || 0
     _withPathLock(path, async () => {
@@ -1981,10 +2097,10 @@ function backgroundWrite(path, content) {
         // The note may have been moved or deleted while this upload was in
         // flight, in which case the object just written is a resurrection: the
         // next listing would mint a second record for it.
-        if (_isOrphanedQueueEntry(path, loadMeta())) await vaultAPI.deleteFile(path).catch(() => {})
+        if (owner === _currentUid() && _isOrphanedQueueEntry(path, loadMeta())) await vaultAPI.deleteFile(path).catch(() => {})
     })
-        .then(() => offlineQueue.dequeueIfUnchanged(path, content))
-        .catch(() => { syncStatus._set('offline') })
+        .then(() => { if (owner === _currentUid()) offlineQueue.dequeueIfUnchanged(path, content) })
+        .catch(() => { if (owner === _currentUid()) syncStatus._set('offline') })
 }
 
 // ── Mobile foreground / network refresh ───────────────────────
@@ -1994,19 +2110,17 @@ function backgroundWrite(path, content) {
 let _mobileHandlersEnabled = false
 
 export function enableMobileRefreshHandlers() {
-    if (_mobileHandlersEnabled) return  // register exactly once per session
+    if (isGuest || _mobileHandlersEnabled) return  // register exactly once per session
     _mobileHandlersEnabled = true
 
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) return
         _lastSyncAt = 0     // the vault may have moved on — re-list on the next view
         syncStatus.check()
-        offlineQueue.flush().then(n => { if (n) syncStatus.check() }).catch(() => {})
     })
 
     window.addEventListener('online', async () => {
         _lastSyncAt = 0
-        await offlineQueue.flush().catch(() => 0)
         syncStatus.check()
     })
 

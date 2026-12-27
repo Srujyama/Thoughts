@@ -33,17 +33,12 @@
     <!-- Fonts load without blocking the first paint: the page renders in the
          fallback face and swaps when the webfont lands. -->
     <link rel="stylesheet"
-          href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400&family=Orbitron:wght@400;700;900&family=Share+Tech+Mono&display=swap"
+          href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Share+Tech+Mono&display=swap"
           media="print" onload="this.media='all'">
     <noscript>
-        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400&family=Orbitron:wght@400;700;900&family=Share+Tech+Mono&display=swap">
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700;900&family=Share+Tech+Mono&display=swap">
     </noscript>
 
-    <!-- marked, KaTeX, highlight.js and Mermaid used to be blocking <script> tags
-         here — well over a megabyte fetched and parsed before the app could paint,
-         on every first visit, even for a note with no code, math or diagrams.
-         They now load on demand from src/lazy.js when a preview actually needs
-         them. Do not put them back in <head>. -->
 </head>
 
 <body>

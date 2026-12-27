@@ -10,6 +10,8 @@
 // Everything here degrades quietly: private-mode browsers that refuse IndexedDB
 // fall back to the in-memory Map, which is still better than nothing.
 
+import { isGuest } from './guest.js'
+
 const DB_NAME = 'nc_vault'
 const DB_VERSION = 1
 const STORE = 'contents'
@@ -24,10 +26,13 @@ const MAX_MEMORY_BYTES = 12 * 1024 * 1024
 
 let _dbPromise = null
 let _uid = null
+let _generation = 0
 const _mem = new Map()        // "uid/path" → { content, updated_at }
 let _memBytes = 0
 
 function _openDb() {
+    // The guest vault already lives in IndexedDB. Cache it in memory only.
+    if (isGuest) return Promise.resolve(null)
     if (_dbPromise) return _dbPromise
     _dbPromise = new Promise(resolve => {
         let req
@@ -82,6 +87,7 @@ export const contentCache = {
     // Scope every key to a user so switching accounts can't leak notes.
     setUser(uid) {
         if (_uid === uid) return
+        _generation++
         _uid = uid
         _mem.clear()
         _memBytes = 0
@@ -95,17 +101,20 @@ export const contentCache = {
     },
 
     async get(path) {
+        const key = _key(path)
+        const generation = _generation
         const hit = contentCache.getSync(path)
         if (hit) return hit
         const db = await _openDb()
         if (!db) return null
         return new Promise(resolve => {
             let req
-            try { req = db.transaction(STORE, 'readonly').objectStore(STORE).get(_key(path)) }
+            try { req = db.transaction(STORE, 'readonly').objectStore(STORE).get(key) }
             catch { resolve(null); return }
             req.onsuccess = () => {
-                const entry = req.result || null
-                if (entry) _remember(_key(path), entry)
+                if (generation !== _generation) return resolve(null)
+                const entry = _mem.get(key) || req.result || null
+                if (entry) _remember(key, entry)
                 resolve(entry)
             }
             req.onerror = () => resolve(null)
@@ -144,6 +153,7 @@ export const contentCache = {
     // One IndexedDB pass at boot that loads this user's notes into memory, so
     // every later open is a synchronous Map hit. Resolves with the entry count.
     async warm() {
+        const generation = _generation
         const db = await _openDb()
         if (!db) return 0
         const prefix = `${_uid || 'anon'}/`
@@ -158,9 +168,9 @@ export const contentCache = {
             const req = store.openCursor(range)
             req.onsuccess = () => {
                 const cursor = req.result
-                if (!cursor) { resolve(count); return }
+                if (!cursor || generation !== _generation) { resolve(count); return }
                 if (typeof cursor.key === 'string' && cursor.key.startsWith(prefix)) {
-                    _remember(cursor.key, cursor.value)
+                    if (!_mem.has(cursor.key)) _remember(cursor.key, cursor.value)
                     count++
                 }
                 cursor.continue()
@@ -173,6 +183,7 @@ export const contentCache = {
     // range — a shared browser's other accounts keep their own cache, the same
     // way they keep their own localStorage meta.
     async clear() {
+        _generation++
         const prefix = `${_uid || 'anon'}/`
         _mem.clear()
         _memBytes = 0

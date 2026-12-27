@@ -7,15 +7,9 @@ export class AuthController {
         this.onAuthSuccess = onAuthSuccess
         this.onShowDocs = onShowDocs
         this._mode = 'login'   // 'login' | 'signup'
-        // On mobile, reveal the form immediately so Safari/iOS can index the
-        // login form for password autofill/save. The click-to-reveal typewriter
-        // intro is desktop-only flourish.
-        this._formRevealed = window.innerWidth <= 768
-        this._cycleTimer = null
     }
 
     render() {
-        const startRevealed = this._formRevealed
         const isSignup = this._mode === 'signup'
         const submitLabel = isSignup ? 'Create account' : 'Sign in'
         const toggleLabel = isSignup ? 'Have an account?' : 'New user?'
@@ -26,14 +20,10 @@ export class AuthController {
             <div class="auth-panel">
                 <div class="auth-logo">
                     <h1 class="app-title" data-text="Thoughts">Thoughts</h1>
-                    <p class="auth-subtitle">an obsidian replacement</p>
+                    <p class="auth-subtitle">Your Markdown notebook</p>
                 </div>
 
-                <button type="button" class="auth-prompt${startRevealed ? ' auth-prompt-gone' : ''}" id="auth-prompt" aria-label="Sign in">
-                    <span class="auth-prompt-text" id="auth-prompt-text"></span><span class="auth-prompt-caret">_</span>
-                </button>
-
-                <form class="auth-form${startRevealed ? '' : ' auth-form-hidden'}" id="auth-form">
+                <form class="auth-form" id="auth-form">
                     <div class="field-group">
                         <label class="field-label" for="auth-email">Email</label>
                         <input
@@ -85,6 +75,11 @@ export class AuthController {
                         <span class="btn-text">Sign in with Google</span>
                     </button>
 
+                    <div class="guest-entry">
+                        <a id="auth-guest" href="?guest=1" aria-describedby="guest-info">Continue without signing in</a>
+                        <p id="guest-info">Guest notes stay in this browser only.</p>
+                    </div>
+
                     <p class="auth-toggle">
                         <span id="toggle-label">${toggleLabel}</span>
                         <button type="button" class="link-btn" id="toggle-mode">${toggleAction}</button>
@@ -99,98 +94,21 @@ export class AuthController {
                     <span>2026</span>
                 </div>
 
-                <button type="button" class="auth-docs-link" id="auth-docs-btn">docs</button>
+                <button type="button" class="auth-docs-link" id="auth-docs-btn">How to use Thoughts</button>
 
                 <div class="scanlines"></div>
             </div>
         `
 
         this._bindEvents()
-        if (startRevealed) {
-            const emailEl = this.container.querySelector('#auth-email')
-            if (emailEl) emailEl.focus()
-        } else {
-            this._startPromptAnimation()
-        }
-    }
-
-    _startPromptAnimation() {
-        const textEl = this.container.querySelector('#auth-prompt-text')
-        if (!textEl) return
-
-        const phrases = [
-            'click to sign in',
-            'open your thoughts',
-            'enter the void',
-            'click to begin',
-        ]
-        let phraseIdx = 0
-        let charIdx = 0
-        let phase = 'typing' // 'typing' | 'holding' | 'deleting'
-
-        const tick = () => {
-            if (this._formRevealed) return
-            const current = phrases[phraseIdx]
-
-            if (phase === 'typing') {
-                charIdx++
-                textEl.textContent = current.slice(0, charIdx)
-                if (charIdx >= current.length) {
-                    phase = 'holding'
-                    this._cycleTimer = setTimeout(tick, 2200)
-                    return
-                }
-                this._cycleTimer = setTimeout(tick, 70 + Math.random() * 40)
-            } else if (phase === 'holding') {
-                phase = 'deleting'
-                this._cycleTimer = setTimeout(tick, 40)
-            } else {
-                charIdx--
-                textEl.textContent = current.slice(0, charIdx)
-                if (charIdx <= 0) {
-                    phase = 'typing'
-                    phraseIdx = (phraseIdx + 1) % phrases.length
-                    this._cycleTimer = setTimeout(tick, 500)
-                    return
-                }
-                this._cycleTimer = setTimeout(tick, 35)
-            }
-        }
-        tick()
-    }
-
-    _stopPromptAnimation() {
-        if (this._cycleTimer) {
-            clearTimeout(this._cycleTimer)
-            this._cycleTimer = null
-        }
+        if (window.matchMedia('(pointer: fine)').matches) this.container.querySelector('#auth-email').focus()
     }
 
     destroy() {
-        this._stopPromptAnimation()
-    }
-
-    _revealForm() {
-        if (this._formRevealed) return
-        this._formRevealed = true
-        this._stopPromptAnimation()
-
-        const prompt = this.container.querySelector('#auth-prompt')
-        const form = this.container.querySelector('#auth-form')
-        if (prompt) prompt.classList.add('auth-prompt-gone')
-        if (form) form.classList.remove('auth-form-hidden')
-
-        setTimeout(() => {
-            const emailEl = this.container.querySelector('#auth-email')
-            if (emailEl) emailEl.focus()
-        }, 280)
+        this.container.replaceChildren()
     }
 
     _bindEvents() {
-        this.container.querySelector('#auth-prompt').addEventListener('click', () => {
-            this._revealForm()
-        })
-
         this.container.querySelector('#auth-form').addEventListener('submit', (e) => {
             e.preventDefault()
             this._handleSubmit()

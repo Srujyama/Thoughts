@@ -1,24 +1,33 @@
 // src/app.js
-import { foldersAPI, filesAPI, auth, vaultAPI, syncStatus, offlineQueue, contentFor, cacheReady, trashAPI } from './api.js'
-import { ensureMarked, ensureHljs, ensureKatex, ensureMermaid, warmMarked, needsMath } from './lazy.js'
-import { contentCache } from './cache.js'
+import { foldersAPI, filesAPI, auth, syncStatus, offlineQueue, contentFor, cacheReady, trashAPI } from './api.js'
+import { isGuest } from './guest.js'
+import { attachLines, lineOffsets } from './editor-lines.js'
+import './editor-lines.css'
+import { ensureMermaid } from './lazy.js'
+import { parseNote, noteIndex, noteSection, splitTarget } from './markdown.js'
+import { icon } from './icons.js'
 import DOMPurify from 'dompurify'
 
 const EDITOR_MODE_KEY     = 'nc_editor_mode'
 const THEME_KEY           = 'nc_theme'
-const AUTOSAVE_KEY        = 'nc_autosave'
-const SIDEBAR_OPEN_KEY    = 'nc_sidebar_open'
-const STARRED_KEY         = 'nc_starred'
-const RECENT_KEY          = 'nc_recent'
-const AUTOLOGOUT_KEY      = 'nc_autologout'
-const AUTOLOGOUT_MIN_KEY  = 'nc_autologout_minutes'
+const AUTOSAVE_KEY        = isGuest ? 'nc_guest_autosave' : 'nc_autosave'
+const SIDEBAR_OPEN_KEY    = isGuest ? 'nc_guest_sidebar_open' : 'nc_sidebar_open'
+const STARRED_KEY         = isGuest ? 'nc_guest_starred' : 'nc_starred'
+const RECENT_KEY          = isGuest ? 'nc_guest_recent' : 'nc_recent'
+const AUTOLOGOUT_KEY      = isGuest ? 'nc_guest_autologout' : 'nc_autologout'
+const AUTOLOGOUT_MIN_KEY  = isGuest ? 'nc_guest_autologout_minutes' : 'nc_autologout_minutes'
+
+const accountAction = isGuest ? 'Sign in' : 'Log out'
 
 const THEMES = [
     { id: 'system',     label: 'System' },
     { id: 'white',      label: 'White' },
     { id: 'black',      label: 'Black' },
-    { id: 'cyberpunk',  label: 'Cyberpunk' },
     { id: 'typewriter', label: 'Typewriter' },
+    { id: 'gazette',    label: 'Gazette' },
+    { id: 'blueprint',  label: 'Blueprint' },
+    { id: 'sketchbook', label: 'Sketchbook' },
+    { id: 'cyberpunk',  label: 'Cyberpunk' },
     { id: 'nord',       label: 'Nord' },
     { id: 'dracula',    label: 'Dracula' },
     { id: 'solarized',  label: 'Solarized' },
@@ -60,13 +69,15 @@ function pushHash(folderPath, fileRef, { replace = false } = {}) {
     } else {
         hash = '#/' + folderPath + '//' + fileRef
     }
+    hash = encodeURI(hash)
     if (location.hash === hash) return
     if (replace) history.replaceState(null, '', hash)
     else history.pushState(null, '', hash)
 }
 
 function readHash() {
-    const raw = location.hash.replace(/^#\/?/, '')
+    let raw = location.hash.replace(/^#\/?/, '')
+    try { raw = decodeURI(raw) } catch { return {} }
     if (!raw) return { folderPath: null, fileRef: null }
     const sep = raw.indexOf('//')
     if (sep !== -1) {
@@ -93,6 +104,9 @@ export class ThoughtCollector {
         this.currentFile = null
         this.editorDirty = false
         this._saving = false
+        this._library = 'All notes'
+        this._sidebarScroll = 0
+        this._order = localStorage.getItem('nc_sort') || 'Title'
         this.editorMode = this._isMobile()
             ? 'edit'
             : (localStorage.getItem(EDITOR_MODE_KEY) || 'split')
@@ -145,6 +159,9 @@ export class ThoughtCollector {
         this._popstateHandler = () => {
             if (this.view === 'editor' && this.editorDirty) this.flushSave({ force: true })
             this.editorDirty = false
+            this._opening = null
+            this._saving = false
+            this._savePromise = null
             this._restoring = true
             try { this._restoreFromHash() } finally { this._restoring = false }
         }
@@ -163,8 +180,8 @@ export class ThoughtCollector {
                 this._showCommandPalette()
                 return
             }
-            // Quick switcher: Ctrl/Cmd+O
-            if (e.key === 'o' && (e.metaKey || e.ctrlKey)) {
+            // Ctrl/Cmd+O works everywhere. K is reserved for links in the editor.
+            if (!e.defaultPrevented && ['o', 'k'].includes(e.key) && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault()
                 if (this._overlayOpen()) return
                 this._showQuickSwitcher()
@@ -186,17 +203,17 @@ export class ThoughtCollector {
         // "unsaved changes" confirm in the same keypress that dismissed it.
         this._escHandler = async (e) => {
             if (e.key === 'Escape') {
-                if (this._overlayOpen()) return
-                if (this._saving) {
-                    this._toast('Please wait — save in progress...')
+                const menu = this.container.querySelector('#editor-actions-menu:not(.hidden)')
+                if (menu && !this._overlayOpen()) {
+                    this.container.querySelector('#editor-menu-btn').click()
+                    this.container.querySelector('#editor-menu-btn').focus()
                     return
                 }
+                if (this._overlayOpen()) return
+                if (this.container.querySelector('.app-sidebar.open')) { this._closeDrawer(); return }
+                if (this.container.querySelector('.focus-mode')) { this._toggleFocusMode(); return }
                 if (this.view === 'editor') {
-                    if (this.editorDirty) {
-                        const ok = await this._showModal({ type: 'confirm', title: 'UNSAVED CHANGES', message: 'Leave without saving?' })
-                        if (!ok) return
-                    }
-                    this.editorDirty = false
+                    if ((this.editorDirty || this._saving) && !await this._leaveEditor()) return
                     this._navigate('files', { replace: true })
                 } else if (this.view === 'files') {
                     const parent = this.currentFolder?.parentId
@@ -212,10 +229,11 @@ export class ThoughtCollector {
         // Flush unsaved editor changes when the tab is hidden/closed (iOS uses
         // pagehide; desktop uses beforeunload to warn). Registered once.
         this._pagehideHandler = () => {
-            if (this.view === 'editor' && this.editorDirty) this.flushSave()
+            if (this.view === 'editor' && this.editorDirty) this.flushSave({ force: true })
         }
         this._beforeunloadHandler = (e) => {
-            if (this.view === 'editor' && this.editorDirty && !this._saving) {
+            if (this.view === 'editor' && this.editorDirty && (!this._saving || this._savingTitle ||
+                !offlineQueue.contains(this.currentFile.path, this.container.querySelector('#file-content')?.value))) {
                 e.preventDefault()
                 e.returnValue = ''
             }
@@ -223,16 +241,11 @@ export class ThoughtCollector {
         window.addEventListener('pagehide', this._pagehideHandler)
         window.addEventListener('beforeunload', this._beforeunloadHandler)
 
-        // Start fetching the markdown renderer now — every preview needs it, and
-        // downloading it alongside the vault listing keeps it off the critical
-        // path without making the first preview wait for a cold fetch.
-        warmMarked()
-
         // Loading the note cache out of IndexedDB is asynchronous, so a panel
         // that reads note bodies can render before it lands and come up empty.
         // Repaint it once the cache is actually there.
         cacheReady.then(() => {
-            if (this._backlinksOpen && this.view === 'editor') this._updateBacklinksPanel()
+            if (!this._destroyed && this._backlinksOpen && this.view === 'editor') this._updateBacklinksPanel()
         }).catch(() => {})
 
         // Start sync status polling
@@ -260,7 +273,7 @@ export class ThoughtCollector {
         const contentArea = this.container.querySelector('#file-content')
         if (!contentArea) return
         const content = contentArea.value
-        const title = titleInput ? titleInput.value : this.currentFile.title
+        const title = titleInput?.value.trim() || this.currentFile.title
         const path = this.currentFile.path
         // Optimistically clear the dirty flag so we don't double-fire.
         this.editorDirty = false
@@ -275,11 +288,9 @@ export class ThoughtCollector {
         // Queueing is a synchronous localStorage write and does survive that,
         // so park the body there first — a completed update clears it again.
         if (path) offlineQueue.enqueue(path, content)
-        return filesAPI.update(this.currentFolder.id, this.currentFile.id, { title, content })
-            .catch(() => {
-                // Offline / failed — refresh the queued copy so it replays on reconnect.
-                if (path) offlineQueue.enqueue(path, content)
-            })
+        // The API already parks the rescue copy before upload. A delayed
+        // failure must never replace a subsequent edit with this snapshot.
+        return filesAPI.update(this.currentFolder.id, this.currentFile.id, { title, content }).catch(() => {})
     }
 
     // ── Autologout (inactivity-based) ─────────────────────────
@@ -321,6 +332,8 @@ export class ThoughtCollector {
         document.removeEventListener('keydown', this._escHandler)
         document.removeEventListener('keydown', this._globalKeyHandler)
         if (this._popstateHandler) window.removeEventListener('popstate', this._popstateHandler)
+        this._opening = null
+        this._destroyed = true
         this._removeLifecycleHandlers()
         this._clearDocumentListeners()
         this._clearAutologoutTimer()
@@ -328,7 +341,6 @@ export class ThoughtCollector {
         clearTimeout(this._previewTimer)
         if (this._vvCleanup) { this._vvCleanup(); this._vvCleanup = null }
         if (this._syncUnsub) { this._syncUnsub(); this._syncUnsub = null }
-        if (this._scrollMirror) { this._scrollMirror.remove(); this._scrollMirror = null }
         if (this._autologoutActivityHandler) {
             const events = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll']
             events.forEach(ev => document.removeEventListener(ev, this._autologoutActivityHandler, true))
@@ -345,7 +357,7 @@ export class ThoughtCollector {
         // destroy() drops the editor's DOM and every timer pointing at it, so an
         // unsaved note has to be written before that — and before auth.logout()
         // invalidates the credentials the write needs.
-        await this.flushSave()
+        await this.flushSave({ force: true })
         this.destroy()
         try { await auth.logout() } catch (e) { /* ignore */ }
         this._toast('Logged out due to inactivity')
@@ -361,10 +373,22 @@ export class ThoughtCollector {
 
         dot.className = 'sync-dot'
         switch (status) {
-            case 'synced':
+            case 'local':
+            case 'synced': {
+                const statusEl = this.container.querySelector('#save-status')
+                if (!this.editorDirty && statusEl?.textContent === 'Queued') {
+                    statusEl.textContent = 'Saved'
+                    statusEl.className = 'save-status saved'
+                }
                 dot.classList.add('sync-ok')
-                label.textContent = 'Synced'
-                btn.title = 'Connected and in sync — click to re-check'
+                label.textContent = isGuest ? 'Local only' : 'Synced'
+                btn.title = isGuest ? 'Guest notes are saved in this browser only' : 'Connected and in sync — click to re-check'
+                break
+            }
+            case 'pending':
+                dot.classList.add('sync-checking')
+                label.textContent = 'Pending'
+                btn.title = isGuest ? 'Waiting to save in this browser. Click to retry.' : 'Local changes waiting to upload. Click to retry.'
                 break
             case 'checking':
                 dot.classList.add('sync-checking')
@@ -426,6 +450,7 @@ export class ThoughtCollector {
         if (label) label.textContent = THEMES.find(t => t.id === themeId)?.label || ''
         this.container.querySelectorAll('.theme-dropdown-item').forEach(b => {
             b.classList.toggle('active', b.dataset.theme === themeId)
+            b.setAttribute('aria-pressed', String(b.dataset.theme === themeId))
         })
     }
 
@@ -447,6 +472,9 @@ export class ThoughtCollector {
         // A deliberate navigation overrides wherever the cold-boot URL was
         // headed — don't teleport the user afterwards.
         this._pendingHash = null
+        this._opening = null
+        this._saving = false
+        this._savePromise = null
         this.view = view
         if (folder !== undefined) this.currentFolder = folder
         if (file   !== undefined) this.currentFile   = file
@@ -542,7 +570,10 @@ export class ThoughtCollector {
         // from the last saved body and drop everything typed since.
         if (this.view === 'editor' && this.editorDirty) {
             const live = this.container.querySelector('#file-content')
-            if (live) this._liveBody = live.value
+            if (live) {
+                this._liveBody = live.value
+                this._liveTitle = this.container.querySelector('#file-title')?.value
+            }
         }
         if (this.view === 'folders') this._renderFolders()
         else if (this.view === 'files') this._renderFiles()
@@ -693,24 +724,31 @@ export class ThoughtCollector {
 
         const themeOptions = THEMES.map(t => `
             <button class="theme-dropdown-item ${t.id === currentTheme ? 'active' : ''}"
-                    data-theme="${t.id}">
+                    data-theme="${t.id}" aria-pressed="${t.id === currentTheme}">
                 <span class="theme-dropdown-swatch" data-theme="${t.id}"></span>
                 <span class="theme-dropdown-label">${t.label}</span>
             </button>
         `).join('')
 
         const sidebarHtml = this._buildSidebarTree(null, 0)
+        const hidden = localStorage.getItem('nc_sidebar_hidden') === 'true'
+        const mod = navigator.platform.includes('Mac') ? '⌘' : 'Ctrl '
 
         const sidebarEl = sidebar ? `
             <nav class="app-sidebar" id="app-sidebar">
+                <div class="sidebar-tools">
+                    <button id="sidebar-search">${icon('Search')} Search notes <kbd>${mod}O</kbd></button>
+                    <button id="sidebar-library" class="${this.view === 'folders' ? 'current' : ''}">${icon('NotebookPen')} Notes</button>
+                    <button id="sidebar-create">${icon('SquarePen')} New note</button>
+                </div>
                 <div class="sidebar-header">
                     <span class="sidebar-title">Folders</span>
-                    <button class="sidebar-new-btn" id="sidebar-new-folder" title="New folder">+</button>
+                    <button class="sidebar-new-btn" id="sidebar-new-folder" title="New folder" aria-label="New folder">${icon('Plus')}</button>
                 </div>
                 <div class="sidebar-list">${sidebarHtml || this._sidebarEmpty()}</div>
                 <div class="sidebar-footer">
                     <button class="sidebar-settings-btn" id="sidebar-settings-btn" title="Settings">
-                        <span class="sidebar-settings-icon">&#9881;</span>
+                        ${icon('Settings')}
                         <span class="sidebar-settings-label">Settings</span>
                     </button>
                 </div>
@@ -718,28 +756,30 @@ export class ThoughtCollector {
         ` : ''
 
         return `
-            <div class="app-shell">
+            <div class="app-shell ${hidden ? 'sidebar-hidden' : ''}">
                 <header class="app-header">
                     <div class="header-left">
+                        <button id="toggle-sidebar" class="quiet-btn" aria-label="Toggle sidebar" aria-expanded="${!hidden}" title="Toggle sidebar">${icon('PanelLeft')}</button>
                         ${sidebar ? `<button class="mobile-hamburger" id="mobile-menu-btn" title="Menu" aria-label="Open folder menu" aria-expanded="false" aria-controls="app-sidebar">
                             <span></span><span></span><span></span>
                         </button>` : ''}
-                        <button class="breadcrumb-back-btn" id="breadcrumb-back" title="Back" aria-label="Back">&larr;</button>
+                        <button class="breadcrumb-back-btn" id="breadcrumb-back" title="Back" aria-label="Back">${icon('ArrowLeft')}</button>
                         <button class="app-logo-btn" id="go-home" title="Home">
-                            <h1 class="app-title small" data-text="Thoughts">Thoughts</h1>
+                            <span class="wordmark">Thoughts</span>
                         </button>
                         <nav class="breadcrumb" id="breadcrumb">${this._buildBreadcrumb()}</nav>
                     </div>
                     <div class="header-right">
+                        <button id="open-search" class="quiet-btn" aria-label="Search notes" title="Search notes (${mod}O)">${icon('Search')}</button>
                         <button class="sync-status-btn" id="sync-status-btn" title="Sync status">
                             <span class="sync-dot" id="sync-dot"></span>
                             <span class="sync-label" id="sync-label">Checking...</span>
                         </button>
                         <div class="header-actions-desktop">
-                            <button class="header-icon-btn" id="graph-view-btn" title="Graph view (${navigator.platform.includes('Mac') ? 'Cmd' : 'Ctrl'}+G)">&#9672;</button>
-                            <button class="header-icon-btn" id="cmd-palette-btn" title="Command palette (${navigator.platform.includes('Mac') ? 'Cmd' : 'Ctrl'}+P)">&#8984;</button>
+                            <button class="header-icon-btn" id="graph-view-btn" title="Graph view (${navigator.platform.includes('Mac') ? 'Cmd' : 'Ctrl'}+G)" aria-label="Graph view">${icon('Network')}</button>
+                            <button class="header-icon-btn" id="cmd-palette-btn" title="Command palette (${navigator.platform.includes('Mac') ? 'Cmd' : 'Ctrl'}+P)" aria-label="Command palette">${icon('Command')}</button>
                             <div class="theme-picker" id="theme-picker">
-                                <button class="theme-toggle-btn" id="theme-toggle-btn" title="Change theme">
+                                <button class="theme-toggle-btn" id="theme-toggle-btn" title="Change theme" aria-expanded="false" aria-controls="theme-dropdown">
                                     <span class="theme-toggle-swatch" data-theme="${currentTheme}"></span>
                                     <span class="theme-toggle-label">${currentLabel}</span>
                                 </button>
@@ -747,18 +787,18 @@ export class ThoughtCollector {
                                     ${themeOptions}
                                 </div>
                             </div>
-                            <button class="header-logout-btn" id="logout-btn" title="Log out">
-                                <span class="btn-text">LOG OUT</span>
+                            <button class="header-logout-btn" id="logout-btn" title="${accountAction}">
+                                <span class="btn-text">${accountAction}</span>
                             </button>
                         </div>
                         <div class="header-overflow" id="header-overflow">
-                            <button class="header-overflow-btn" id="header-overflow-btn" title="More" aria-label="More options" aria-expanded="false" aria-controls="header-overflow-menu">&#8942;</button>
+                            <button class="header-overflow-btn" id="header-overflow-btn" title="More" aria-label="More options" aria-expanded="false" aria-controls="header-overflow-menu">${icon('Ellipsis')}</button>
                             <div class="header-overflow-menu" id="header-overflow-menu" role="menu">
                                 <button class="overflow-item" id="overflow-graph">Graph view</button>
                                 <button class="overflow-item" id="overflow-cmd">Command palette</button>
                                 <button class="overflow-item" id="overflow-theme">Theme</button>
                                 <button class="overflow-item" id="overflow-settings">Settings</button>
-                                <button class="overflow-item overflow-logout" id="overflow-logout">Log out</button>
+                                <button class="overflow-item overflow-logout" id="overflow-logout">${accountAction}</button>
                             </div>
                         </div>
                     </div>
@@ -774,16 +814,23 @@ export class ThoughtCollector {
         `
     }
 
-    // Recursively build sidebar folder tree with collapsible sections and .md file dots
-    _buildSidebarTree(parentId, depth) {
-        const children = parentId === null
-            ? foldersAPI.listRoots()
-            : foldersAPI.listChildren(parentId)
+    // Index once per paint. Re-scanning the entire vault for every branch
+    // made opening a single note quadratic in the number of folders.
+    _buildSidebarTree(parentId, depth, index = null) {
+        if (!index) {
+            index = new Map()
+            for (const folder of foldersAPI.list()) {
+                const parent = folder.parentId || null
+                if (!index.has(parent)) index.set(parent, [])
+                index.get(parent).push(folder)
+            }
+        }
+        const children = index.get(parentId) || []
         if (!children.length) return ''
 
         return children.map(f => {
             const isActive = this.currentFolder?.id === f.id
-            const subChildren = foldersAPI.listChildren(f.id)
+            const subChildren = index.get(f.id) || []
             const hasChildren = subChildren.length > 0 || f.files.length > 0
             const isCollapsed = this._collapsedFolders.has(f.id)
             const indent = depth * 12
@@ -797,14 +844,14 @@ export class ThoughtCollector {
                     <button class="sidebar-file-dot ${isFileActive ? 'active' : ''}" data-folder-id="${f.id}" data-file-id="${file.id}"
                             title="${this._esc(file.title)}"
                             style="padding-left: calc(0.75rem + ${indent + 20}px)">
-                        <span class="sidebar-dot-icon">${isStarred ? '&#9733;' : '·'}</span>
+                        <span class="sidebar-dot-icon">${icon(isStarred ? 'Star' : 'FileText')}</span>
                         <span class="sidebar-dot-name">${this._esc(file.title)}</span>
                     </button>
                 `}).join('')
                 : ''
 
             const chevron = hasChildren
-                ? `<span class="sidebar-chevron ${isCollapsed ? 'collapsed' : ''}">${isCollapsed ? '▶' : '▼'}</span>`
+                ? `<span class="sidebar-chevron ${isCollapsed ? 'collapsed' : ''}">${icon(isCollapsed ? 'ChevronRight' : 'ChevronDown')}</span>`
                 : `<span class="sidebar-chevron-spacer"></span>`
 
             return `
@@ -816,12 +863,12 @@ export class ThoughtCollector {
                             style="padding-left: calc(0.75rem + ${indent}px)"
                             title="${this._esc(f.path)}">
                         <span class="sidebar-toggle" data-toggle-id="${f.id}">${hasChildren ? chevron : ''}</span>
-                        <span class="sidebar-name">${this._esc(f.name)}</span>
+                        ${icon(isActive ? 'FolderOpen' : 'Folder')}<span class="sidebar-name">${this._esc(f.name)}</span>
                         <span class="sidebar-count">${f.files.length}</span>
                     </button>
                     ${!isCollapsed ? `
                         ${fileDots}
-                        ${this._buildSidebarTree(f.id, depth + 1)}
+                        ${this._buildSidebarTree(f.id, depth + 1, index)}
                     ` : ''}
                 </div>
             `
@@ -874,7 +921,7 @@ export class ThoughtCollector {
     // yet", not "you have no folders" — don't assert the second one.
     _sidebarEmpty() {
         return this._hasSynced
-            ? '<p class="sidebar-empty">No folders yet</p>'
+            ? '<p class="sidebar-empty">Start your notebook</p>'
             : '<p class="sidebar-empty loading-text">Loading…</p>'
     }
 
@@ -896,6 +943,8 @@ export class ThoughtCollector {
     }
 
     _clearDocumentListeners() {
+        this._lines?.destroy()
+        this._lines = null
         if (this._docListeners) {
             this._docListeners.forEach(([type, fn]) => document.removeEventListener(type, fn))
         }
@@ -912,15 +961,54 @@ export class ThoughtCollector {
         this._clearDocumentListeners()
         if (this._vvCleanup) { this._vvCleanup(); this._vvCleanup = null }
 
+        const shell = this.container.querySelector('.app-shell')
+        const tree = shell.querySelector('.sidebar-list')
+        if (tree) {
+            tree.scrollTop = this._sidebarScroll
+            const active = tree.querySelector('.sidebar-file-dot.active') || tree.querySelector('.sidebar-folder.active')
+            if (active && !this._isMobile()) active.scrollIntoView({ block: 'nearest' })
+            tree.onscroll = () => { this._sidebarScroll = tree.scrollTop }
+        }
+        const toggle = shell.querySelector('#toggle-sidebar')
+        toggle.addEventListener('click', () => {
+            const hidden = shell.classList.toggle('sidebar-hidden')
+            toggle.setAttribute('aria-expanded', String(!hidden))
+            localStorage.setItem('nc_sidebar_hidden', hidden)
+        })
+        for (const btn of shell.querySelectorAll('#open-search, #sidebar-search')) {
+            btn.onclick = () => { this._closeDrawer(); this._showQuickSwitcher() }
+        }
+        const library = shell.querySelector('#sidebar-library')
+        if (library) library.onclick = () => { this._closeDrawer(); shell.querySelector('#go-home').click() }
+        const create = shell.querySelector('#sidebar-create')
+        if (create) create.onclick = () => { this._closeDrawer(); this._promptNewFile() }
+        for (const card of shell.querySelectorAll('.folder-card:not(.folder-card-skeleton), .file-card')) {
+            const label = card.querySelector('.folder-info,.file-info')
+            label.tabIndex = 0
+            label.setAttribute('role', 'button')
+            label.onkeydown = e => {
+                if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); label.click() }
+            }
+        }
+        for (const btn of shell.querySelectorAll('.fmt-btn[data-fmt]')) {
+            const glyph = icon(btn.dataset.fmt)
+            if (glyph) btn.innerHTML = glyph
+            btn.setAttribute('aria-label', btn.title)
+        }
         // Sync status indicator
         this._updateSyncUI(syncStatus.get())
         if (this._syncUnsub) this._syncUnsub()
         this._syncUnsub = syncStatus.onChange(s => this._updateSyncUI(s))
 
         const syncBtn = this.container.querySelector('#sync-status-btn')
-        if (syncBtn) syncBtn.addEventListener('click', () => {
-            syncStatus.check()
+        if (syncBtn) syncBtn.addEventListener('click', async () => {
+            await syncStatus.check()
+            if (!syncBtn.isConnected) return
             const pending = offlineQueue.getPending().length
+            if (isGuest) {
+                this._toast(pending ? 'Local save pending. Check your browser storage.' : 'Guest notes stay in this browser. Clearing site data deletes them.')
+                return
+            }
             this._toast(`Sync: ${syncStatus.get()}${pending ? ` · ${pending} pending` : ''}`)
         })
 
@@ -996,12 +1084,7 @@ export class ThoughtCollector {
             // Hidden on the root folders view (nothing to go back to)
             backBtn.style.display = this.view === 'folders' ? 'none' : ''
             backBtn.addEventListener('click', async () => {
-                if (this._saving) { this._toast('Please wait — save in progress...'); return }
-                if (this.editorDirty) {
-                    const ok = await this._showModal({ type: 'confirm', title: 'UNSAVED CHANGES', message: 'Leave without saving?' })
-                    if (!ok) return
-                }
-                this.editorDirty = false
+                if ((this.editorDirty || this._saving) && !await this._leaveEditor()) return
                 if (this.view === 'editor') { this._navigate('files', { replace: true }); return }
                 const parent = this.currentFolder?.parentId
                     ? foldersAPI.list().find(f => f.id === this.currentFolder.parentId)
@@ -1013,12 +1096,7 @@ export class ThoughtCollector {
 
         // Logout
         this.container.querySelector('#logout-btn').addEventListener('click', async () => {
-            if (this._saving) { this._toast('Please wait — save in progress...'); return }
-            if (this.view === 'editor' && this.editorDirty) {
-                const ok = await this._showModal({ type: 'confirm', title: 'UNSAVED CHANGES', message: 'Leave without saving?' })
-                if (!ok) return
-            }
-            this.editorDirty = false
+            if ((this.editorDirty || this._saving) && !await this._leaveEditor()) return
             this.destroy()
             await auth.logout()
             this.onLogout()
@@ -1026,24 +1104,14 @@ export class ThoughtCollector {
 
         // Home logo
         this.container.querySelector('#go-home').addEventListener('click', async () => {
-            if (this._saving) { this._toast('Please wait — save in progress...'); return }
-            if (this.editorDirty) {
-                const ok = await this._showModal({ type: 'confirm', title: 'UNSAVED CHANGES', message: 'Leave without saving?' })
-                if (!ok) return
-            }
-            this.editorDirty = false
+            if ((this.editorDirty || this._saving) && !await this._leaveEditor()) return
             this._navigate('folders')
         })
 
         // Breadcrumb folder links
         this.container.querySelectorAll('.breadcrumb-link[data-folder-id]').forEach(btn => {
             btn.addEventListener('click', async () => {
-                if (this._saving) { this._toast('Please wait — save in progress...'); return }
-                if (this.editorDirty) {
-                    const ok = await this._showModal({ type: 'confirm', title: 'UNSAVED CHANGES', message: 'Leave without saving?' })
-                    if (!ok) return
-                }
-                this.editorDirty = false
+                if ((this.editorDirty || this._saving) && !await this._leaveEditor()) return
                 const folder = foldersAPI.list().find(f => f.id === btn.dataset.folderId)
                 if (folder) this._navigate('files', { folder })
             })
@@ -1053,69 +1121,77 @@ export class ThoughtCollector {
         const themeToggleBtn = this.container.querySelector('#theme-toggle-btn')
         const themeDropdown = this.container.querySelector('#theme-dropdown')
         if (themeToggleBtn && themeDropdown) {
+            const showThemes = open => {
+                themeDropdown.classList.toggle('open', open)
+                themeToggleBtn.setAttribute('aria-expanded', String(open))
+                if (open) {
+                    themeToggleBtn.focus({ preventScroll: true })
+                    themeDropdown.querySelector('.active')?.scrollIntoView({ block: 'nearest' })
+                }
+            }
             themeToggleBtn.addEventListener('click', (e) => {
                 e.stopPropagation()
-                themeDropdown.classList.toggle('open')
+                showThemes(!themeDropdown.classList.contains('open'))
+            })
+            themeToggleBtn.parentElement.addEventListener('keydown', e => {
+                if (!themeDropdown.classList.contains('open')) return
+                if (e.key === 'Escape') {
+                    e.stopPropagation()
+                    showThemes(false)
+                    themeToggleBtn.focus()
+                } else if (['ArrowDown', 'ArrowUp'].includes(e.key)) {
+                    e.preventDefault()
+                    const items = [...themeDropdown.querySelectorAll('button')]
+                    const index = items.indexOf(document.activeElement)
+                    const next = index < 0 ? items.findIndex(btn => btn.classList.contains('active'))
+                        : (index + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+                    items[next]?.focus()
+                }
+            })
+            themeToggleBtn.parentElement.addEventListener('focusout', e => {
+                if (e.relatedTarget && !themeToggleBtn.parentElement.contains(e.relatedTarget)) showThemes(false)
             })
             // Close dropdown when clicking outside
             this._onDocument('click', (e) => {
                 if (!themeDropdown.contains(e.target) && e.target !== themeToggleBtn) {
-                    themeDropdown.classList.remove('open')
+                    showThemes(false)
                 }
             })
             this.container.querySelectorAll('.theme-dropdown-item').forEach(btn => {
                 btn.addEventListener('click', () => {
                     this._applyTheme(btn.dataset.theme)
-                    themeDropdown.classList.remove('open')
+                    showThemes(false)
                     this._syncThemePicker(btn.dataset.theme)
+                    themeToggleBtn.focus({ preventScroll: true })
                 })
             })
         }
 
-        // Sidebar folder clicks (navigate to folder)
-        this.container.querySelectorAll('.sidebar-folder').forEach(btn => {
-            btn.addEventListener('click', async (e) => {
-                // Check if user clicked the toggle chevron
-                const toggle = e.target.closest('.sidebar-toggle')
-                if (toggle) {
-                    e.stopPropagation()
-                    const folderId = toggle.dataset.toggleId || btn.dataset.folderId
-                    this._toggleSidebarFolder(folderId)
-                    return
-                }
-                if (this._saving) { this._toast('Please wait — save in progress...'); return }
-                if (this.editorDirty) {
-                    const ok = await this._showModal({ type: 'confirm', title: 'UNSAVED CHANGES', message: 'Leave without saving?' })
-                    if (!ok) return
-                }
-                this.editorDirty = false
-                const folder = foldersAPI.list().find(f => f.id === btn.dataset.folderId)
-                if (folder) this._navigate('files', { folder })
-            })
-            this._bindSidebarFolderKeys(btn)
-        })
-
-        // Sidebar toggle buttons (chevrons without folder-id on the span)
-        this.container.querySelectorAll('.sidebar-toggle[data-toggle-id]').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                e.stopPropagation()
-                this._toggleSidebarFolder(btn.dataset.toggleId)
-            })
-        })
-
-        // Sidebar file dots - open file directly
-        this.container.querySelectorAll('.sidebar-file-dot').forEach(btn => {
-            btn.addEventListener('click', async (e) => {
-                e.stopPropagation()
-                if (this._saving) { this._toast('Please wait — save in progress...'); return }
-                const folder = foldersAPI.list().find(f => f.id === btn.dataset.folderId)
-                if (!folder) return
+        // Delegate so collapsing a branch never loses navigation guards.
+        tree?.addEventListener('click', async e => {
+            const btn = e.target.closest('button[data-folder-id]')
+            if (!btn) return
+            if (e.target.closest('.sidebar-toggle') && btn.hasAttribute('aria-expanded')) {
+                this._toggleSidebarFolder(btn.dataset.folderId)
+                return
+            }
+            const folder = foldersAPI.list().find(f => f.id === btn.dataset.folderId)
+            if (!folder) return
+            if (btn.dataset.fileId) {
                 const file = folder.files.find(f => f.id === btn.dataset.fileId)
-                if (file) {
-                    this.currentFolder = folder
-                    await this._openFile(file)
-                }
-            })
+                return this._openFile(file, folder)
+            }
+            if ((this.editorDirty || this._saving) && !await this._leaveEditor()) return
+            this._navigate('files', { folder })
+        })
+        tree?.addEventListener('keydown', e => {
+            const btn = e.target.closest('.sidebar-folder[aria-expanded]')
+            if (!btn || !['ArrowLeft','ArrowRight'].includes(e.key)) return
+            const id = btn.dataset.folderId
+            if ((e.key === 'ArrowLeft') === this._collapsedFolders.has(id)) return
+            e.preventDefault()
+            this._toggleSidebarFolder(id)
+            tree.querySelector(`.sidebar-folder[data-folder-id="${id}"]`)?.focus()
         })
 
         // Header action buttons (graph view, command palette)
@@ -1194,26 +1270,6 @@ export class ThoughtCollector {
         })
     }
 
-    // The collapse chevron is a plain span inside the folder button, so a mouse
-    // can aim at it but a keyboard cannot: activating the button always reports
-    // the button itself as the target, and therefore always navigates. Left and
-    // Right are the tree-widget convention for collapsing and expanding a node.
-    _bindSidebarFolderKeys(btn) {
-        btn.addEventListener('keydown', (e) => {
-            if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
-            // Only folders with something to show carry aria-expanded, and only
-            // those have a chevron to operate.
-            if (!btn.hasAttribute('aria-expanded')) return
-            const id = btn.dataset.folderId
-            const collapsed = this._collapsedFolders.has(id)
-            if (e.key === 'ArrowLeft' ? collapsed : !collapsed) return
-            e.preventDefault()
-            this._toggleSidebarFolder(id)
-            // The list is rebuilt from scratch, taking the focused node with it.
-            this.container.querySelector(`.sidebar-folder[data-folder-id="${id}"]`)?.focus()
-        })
-    }
-
     _toggleSidebarFolder(folderId) {
         if (this._collapsedFolders.has(folderId)) {
             this._collapsedFolders.delete(folderId)
@@ -1225,44 +1281,6 @@ export class ThoughtCollector {
         const sidebarList = this.container.querySelector('.sidebar-list')
         if (sidebarList) {
             sidebarList.innerHTML = this._buildSidebarTree(null, 0) || this._sidebarEmpty()
-            // Re-bind sidebar events
-            this.container.querySelectorAll('.sidebar-folder').forEach(btn => {
-                btn.addEventListener('click', async (e) => {
-                    const toggle = e.target.closest('.sidebar-toggle')
-                    if (toggle) {
-                        e.stopPropagation()
-                        this._toggleSidebarFolder(toggle.dataset.toggleId || btn.dataset.folderId)
-                        return
-                    }
-                    if (this.editorDirty) {
-                        const ok = await this._showModal({ type: 'confirm', title: 'UNSAVED CHANGES', message: 'Leave without saving?' })
-                        if (!ok) return
-                    }
-                    this.editorDirty = false
-                    const folder = foldersAPI.list().find(f => f.id === btn.dataset.folderId)
-                    if (folder) this._navigate('files', { folder })
-                })
-                this._bindSidebarFolderKeys(btn)
-            })
-            this.container.querySelectorAll('.sidebar-toggle[data-toggle-id]').forEach(btn => {
-                btn.addEventListener('click', (e) => {
-                    e.stopPropagation()
-                    this._toggleSidebarFolder(btn.dataset.toggleId)
-                })
-            })
-            this.container.querySelectorAll('.sidebar-file-dot').forEach(btn => {
-                btn.addEventListener('click', async (e) => {
-                    e.stopPropagation()
-                    const folder = foldersAPI.list().find(f => f.id === btn.dataset.folderId)
-                    if (!folder) return
-                    const file = folder.files.find(f => f.id === btn.dataset.fileId)
-                    if (file) {
-                        this.currentFolder = folder
-                        await this._openFile(file)
-                    }
-                })
-            })
-            // Re-bind sidebar drag-and-drop after re-render
             this._bindSidebarDragDrop()
         }
     }
@@ -1276,14 +1294,22 @@ export class ThoughtCollector {
         this._paintFolders(foldersAPI.listRoots())
 
         let retried = false
-        const doSync = () => foldersAPI.listFromCloud()
+        const doSync = () => this._destroyed ? Promise.resolve() : foldersAPI.listFromCloud()
             .then(() => {
+                if (this._destroyed) return
                 this._hasSynced = true
                 this._syncFailed = false
-                if (this.view === 'folders') this._paintFolders(foldersAPI.listRoots())
+                if (this.view === 'folders') {
+                    const scroll = this.container.querySelector('.app-main')?.scrollTop || 0
+                    const drawerOpen = this.container.querySelector('.app-sidebar.open')
+                    this._paintFolders(foldersAPI.listRoots())
+                    this.container.querySelector('.app-main').scrollTop = scroll
+                    if (drawerOpen) this._setDrawerOpen(true)
+                }
                 this._resolvePendingHash()
             })
             .catch(err => {
+                if (this._destroyed) return
                 if (retried) {
                     // Out of retries: say so. Falling back to the empty state
                     // would claim the vault is empty when we simply couldn't
@@ -1300,18 +1326,41 @@ export class ThoughtCollector {
     }
 
     _paintFolders(folders) {
+        const all = this._getAllFiles()
+        const byId = new Map(all.map(f => [f.id, f]))
+        const recent = this._recent.map(r => byId.get(r.fileId)).filter(Boolean)
+        const notes = this._library === 'Recent' ? recent :
+            (this._library === 'Starred' ? all.filter(f => this._starred.has(f.id)) : all)
+                .sort((a, b) => (this._order === 'Modified' && (Date.parse(b.updated_at) || 0) - (Date.parse(a.updated_at) || 0)) || a.title.localeCompare(b.title))
+        const folderView = this._library === 'Folders'
+        const showFolders = folderView || !folders.length
+        const empty = {
+            'All notes': 'Create a note or import a Markdown folder.',
+            Recent: 'Notes you open will appear here.',
+            Starred: 'Use the star beside a note to keep it here.',
+        }
+        const rows = showFolders ? '' : notes.map(f => `
+            <div class="note-row">
+                <button class="open-note" data-file="${f.id}">
+                    ${icon('FileText')}<span class="row-title">${this._esc(f.title)}</span>
+                    <span class="row-folder">${icon('Folder')}${this._esc(f.folderPath)}</span>
+                    <span class="row-time">${this._relTime(f.updated_at)}</span>
+                </button>
+                <button class="quiet-btn row-star" data-star="${f.id}" aria-pressed="${this._starred.has(f.id)}"
+                    aria-label="Star ${this._esc(f.title)}" title="Star note">${icon('Star')}</button>
+            </div>`).join('')
         const folderCards = folders.length
             ? folders.map((f) => `
                 <div class="folder-card" data-id="${f.id}" draggable="true">
-                    <div class="folder-icon">▶</div>
+                    <div class="folder-icon">${icon('Folder')}</div>
                     <div class="folder-info">
                         <span class="folder-name">${this._esc(f.name)}</span>
                         <span class="folder-meta">${f.files.length} file${f.files.length !== 1 ? 's' : ''}</span>
                     </div>
                     <div class="folder-actions">
-                        <button class="icon-btn move-item-btn" data-id="${f.id}" data-type="folder" title="Move" aria-label="Move folder ${this._esc(f.name)}">mv</button>
-                        <button class="icon-btn rename-folder-btn" data-id="${f.id}" title="Rename" aria-label="Rename folder ${this._esc(f.name)}">rn</button>
-                        <button class="icon-btn delete-folder-btn" data-id="${f.id}" title="Delete" aria-label="Delete folder ${this._esc(f.name)}">x</button>
+                        <button class="icon-btn move-item-btn" data-id="${f.id}" data-type="folder" title="Move" aria-label="Move folder ${this._esc(f.name)}">${icon('FolderInput')}</button>
+                        <button class="icon-btn rename-folder-btn" data-id="${f.id}" title="Rename" aria-label="Rename folder ${this._esc(f.name)}">${icon('Pencil')}</button>
+                        <button class="icon-btn delete-folder-btn" data-id="${f.id}" title="Delete" aria-label="Delete folder ${this._esc(f.name)}">${icon('Trash2')}</button>
                     </div>
                 </div>
             `).join('')
@@ -1322,7 +1371,7 @@ export class ThoughtCollector {
             : !this._hasSynced && !this._syncFailed
                 ? Array.from({ length: 3 }, () => `
                     <div class="folder-card folder-card-skeleton" aria-hidden="true">
-                        <div class="folder-icon">▶</div>
+                        <div class="folder-icon">${icon('Folder')}</div>
                         <div class="folder-info">
                             <span class="folder-name skeleton-bar"></span>
                             <span class="folder-meta skeleton-bar skeleton-bar-short"></span>
@@ -1332,42 +1381,90 @@ export class ThoughtCollector {
             : this._syncFailed
                 ? `<div class="empty-state">
                     <p class="empty-headline">Couldn't reach your vault</p>
-                    <p class="empty-sub">Check your connection — your notes are safe.</p>
+                    <p class="empty-sub">${isGuest ? 'Allow browser storage for this site and try again.' : 'Check your connection — your notes are safe.'}</p>
                     <button class="cyber-btn compact-btn" id="retry-sync-btn" style="margin-top:1rem;">
                         <span class="btn-text">Retry</span><span class="btn-glow"></span>
                     </button>
                    </div>`
             : `<div class="empty-state">
-                <p class="empty-headline">No folders yet</p>
-                <p class="empty-sub">Create a folder to get started</p>
+                <p class="empty-headline">Start your notebook</p>
+                <p class="empty-sub">Create your first note or import a Markdown folder.</p>
                </div>`
 
         const body = `
             <div class="toolbar">
-                <span class="section-label">Folders</span>
+                <h1 class="section-label">Notes${!showFolders ? `<span class="note-total">${notes.length}</span>` : ''}</h1>
                 <div class="toolbar-actions">
                     <button class="cyber-btn compact-btn" id="upload-root-folder-btn" title="Import an Obsidian vault or folder of .md files">
-                        <span class="btn-text">Import vault</span>
+                        <span class="btn-text">${icon('Upload')} Import vault</span>
                         <span class="btn-glow"></span>
                     </button>
                     <input type="file" id="root-folder-file-input" webkitdirectory multiple style="display:none">
                     <button class="cyber-btn compact-btn" id="trash-btn" title="Recently deleted notes">
-                        <span class="btn-text">Recycle bin</span>
+                        <span class="btn-text">${icon('Trash2')} Recycle bin</span>
                         <span class="btn-glow"></span>
                     </button>
                     <button class="cyber-btn compact-btn" id="new-folder-btn">
-                        <span class="btn-text">+ New folder</span>
+                        <span class="btn-text">${icon('FolderPlus')} New folder</span>
                         <span class="btn-glow"></span>
                     </button>
+                    <button class="cyber-btn compact-btn strong-action" id="new-note"><span class="btn-text">${icon('Plus')} New note</span></button>
                 </div>
             </div>
-            <div class="folder-grid" id="folder-grid">${folderCards}</div>
+            <div class="library-bar">
+                <div class="library-tabs">${['All notes','Recent','Starred','Folders'].map(label =>
+                    `<button data-library="${label}" aria-pressed="${this._library === label}">${label}</button>`).join('')}</div>
+                ${showFolders || this._library === 'Recent' ? '' : `<label class="sort-control" title="Sort notes">
+                    ${icon('ArrowDownWideNarrow')}
+                    <select id="note-sort" aria-label="Sort notes">
+                    <option ${this._order === 'Modified' ? 'selected' : ''}>Modified</option>
+                    <option ${this._order === 'Title' ? 'selected' : ''}>Title</option>
+                    </select>
+                </label>`}
+            </div>
+            <div class="folder-grid" id="folder-grid" ${showFolders ? '' : 'hidden'}>${showFolders ? folderCards : ''}</div>
+            ${showFolders ? '' : `<div class="note-register">${rows || `<p class="empty-state">${empty[this._library]}</p>`}</div>`}
         `
 
         this.container.innerHTML = this._shell(body)
         this._bindShell()
 
+        this.container.querySelector('#new-note').onclick = () => this._promptNewFile()
+        this.container.querySelectorAll('[data-library]').forEach(btn => btn.onclick = () => {
+            this._library = btn.dataset.library
+            this._paintFolders(folders)
+            this.container.querySelector('[data-library][aria-pressed=true]').focus({ preventScroll: true })
+        })
+        this.container.querySelector('#note-sort')?.addEventListener('change', e => {
+            this._order = e.target.value
+            localStorage.setItem('nc_sort', this._order)
+            this._paintFolders(folders)
+            this.container.querySelector('#note-sort').focus()
+        })
+        this.container.querySelector('.note-register')?.addEventListener('click', e => {
+            const btn = e.target.closest('button')
+            if (!btn) return
+            if (btn.dataset.star) {
+                const main = this.container.querySelector('.app-main')
+                const scroll = main.scrollTop
+                this._toggleStar(btn.dataset.star)
+                if (this._library !== 'Starred') {
+                    const starred = this._starred.has(btn.dataset.star)
+                    btn.setAttribute('aria-pressed', String(starred))
+                    const dot = this.container.querySelector(`.sidebar-file-dot[data-file-id="${btn.dataset.star}"] .sidebar-dot-icon`)
+                    if (dot) dot.innerHTML = icon(starred ? 'Star' : 'FileText')
+                    return
+                }
+                this._paintFolders(folders)
+                this.container.querySelector('.app-main').scrollTop = scroll
+                this.container.querySelector(`[data-star="${btn.dataset.star}"]`)?.focus({ preventScroll: true })
+            } else {
+                const file = byId.get(btn.dataset.file)
+                if (file) this._openFile(file, foldersAPI.list().find(f => f.id === file.folderId))
+            }
+        })
         this.container.querySelector('#new-folder-btn').addEventListener('click', () => {
+            this._library = 'Folders'
             this._promptNewFolder(null)
         })
 
@@ -1569,30 +1666,30 @@ export class ThoughtCollector {
 
         const subfolderCards = subfolders.map(f => `
             <div class="folder-card subfolder-card" data-id="${f.id}" draggable="true">
-                <div class="folder-icon">▶</div>
+                <div class="folder-icon">${icon('Folder')}</div>
                 <div class="folder-info">
                     <span class="folder-name">${this._esc(f.name)}</span>
                     <span class="folder-meta">${f.files.length} file${f.files.length !== 1 ? 's' : ''}</span>
                 </div>
                 <div class="folder-actions">
-                    <button class="icon-btn move-item-btn" data-id="${f.id}" data-type="folder" title="Move" aria-label="Move folder ${this._esc(f.name)}">mv</button>
-                    <button class="icon-btn rename-folder-btn" data-id="${f.id}" title="Rename" aria-label="Rename folder ${this._esc(f.name)}">rn</button>
-                    <button class="icon-btn delete-folder-btn" data-id="${f.id}" title="Delete" aria-label="Delete folder ${this._esc(f.name)}">x</button>
+                    <button class="icon-btn move-item-btn" data-id="${f.id}" data-type="folder" title="Move" aria-label="Move folder ${this._esc(f.name)}">${icon('FolderInput')}</button>
+                    <button class="icon-btn rename-folder-btn" data-id="${f.id}" title="Rename" aria-label="Rename folder ${this._esc(f.name)}">${icon('Pencil')}</button>
+                    <button class="icon-btn delete-folder-btn" data-id="${f.id}" title="Delete" aria-label="Delete folder ${this._esc(f.name)}">${icon('Trash2')}</button>
                 </div>
             </div>
         `).join('')
 
         const fileCards = files.map((f) => `
             <div class="file-card" data-id="${f.id}" draggable="true">
-                <div class="file-icon">#</div>
+                <div class="file-icon">${icon('FileText')}</div>
                 <div class="file-info">
                     <span class="file-title">${this._esc(f.title)}</span>
                     <span class="file-meta">${this._relTime(f.updated_at)}</span>
                 </div>
                 <div class="file-actions">
-                    <button class="icon-btn move-item-btn" data-id="${f.id}" data-type="file" title="Move" aria-label="Move note ${this._esc(f.title)}">mv</button>
-                    <button class="icon-btn rename-file-btn" data-id="${f.id}" title="Rename" aria-label="Rename note ${this._esc(f.title)}">rn</button>
-                    <button class="icon-btn delete-file-btn" data-id="${f.id}" title="Delete" aria-label="Delete note ${this._esc(f.title)}">x</button>
+                    <button class="icon-btn move-item-btn" data-id="${f.id}" data-type="file" title="Move" aria-label="Move note ${this._esc(f.title)}">${icon('FolderInput')}</button>
+                    <button class="icon-btn rename-file-btn" data-id="${f.id}" title="Rename" aria-label="Rename note ${this._esc(f.title)}">${icon('Pencil')}</button>
+                    <button class="icon-btn delete-file-btn" data-id="${f.id}" title="Delete" aria-label="Delete note ${this._esc(f.title)}">${icon('Trash2')}</button>
                 </div>
             </div>
         `).join('')
@@ -1624,7 +1721,7 @@ export class ThoughtCollector {
                         <span class="btn-glow"></span>
                     </button>
                     <button class="cyber-btn compact-btn" id="new-file-btn">
-                        <span class="btn-text">+ New file</span>
+                        <span class="btn-text">+ New note</span>
                         <span class="btn-glow"></span>
                     </button>
                 </div>
@@ -1666,7 +1763,7 @@ export class ThoughtCollector {
             fileList.classList.remove('drag-over')
             const dt = e.dataTransfer
             if (dt?.files?.length) {
-                const mdFiles = Array.from(dt.files).filter(f => f.name.endsWith('.md'))
+                const mdFiles = Array.from(dt.files).filter(f => /\.md$/i.test(f.name))
                 if (mdFiles.length) this._handleMdUpload({ files: mdFiles })
             }
         })
@@ -1742,7 +1839,8 @@ export class ThoughtCollector {
 
     // ── .md file upload with progress ────────────────────────
     async _handleMdUpload(input) {
-        const files = Array.from(input.files || []).filter(f => f.name.endsWith('.md'))
+        const destination = this.currentFolder
+        const files = Array.from(input.files || []).filter(f => /\.md$/i.test(f.name))
         if (!files.length) return
 
         const total = files.length
@@ -1754,7 +1852,7 @@ export class ThoughtCollector {
             try {
                 const content = await f.text()
                 const title   = f.name.replace(/\.md$/i, '').replace(/-/g, ' ')
-                await filesAPI.create(this.currentFolder.id, title, content)
+                await filesAPI.create(destination.id, title, content)
                 succeeded++
                 this._updateProgressToast('Uploading', i + 1, total)
             } catch (err) {
@@ -1766,16 +1864,17 @@ export class ThoughtCollector {
         this._hideProgressToast()
         if (succeeded) {
             this._toast(`Uploaded ${succeeded} file${succeeded > 1 ? 's' : ''}`)
-            this.currentFolder = foldersAPI.list().find(f => f.id === this.currentFolder.id)
-            this._render()
+            if (destination === this.currentFolder && this.view === 'files') this._render()
         }
         if (input.value !== undefined) input.value = ''
     }
 
     // ── Folder upload with progress ───────────────────────────
     async _handleFolderUpload(input) {
+        const destination = this.currentFolder
         const allFiles = Array.from(input.files || [])
-        const mdFiles = allFiles.filter(f => f.name.endsWith('.md'))
+        const mdFiles = allFiles.filter(f => /\.md$/i.test(f.name) &&
+            !/(^|\/)\.(obsidian|trash)\//i.test(f.webkitRelativePath || ''))
         if (!mdFiles.length) {
             this._toast('No .md files found in folder')
             if (input.value !== undefined) input.value = ''
@@ -1796,7 +1895,7 @@ export class ThoughtCollector {
                 const fileName = subParts[subParts.length - 1]
                 const subFolderParts = subParts.slice(0, -1)
 
-                let targetFolder = this.currentFolder
+                let targetFolder = destination
                 for (const seg of subFolderParts) {
                     if (!seg) continue
                     let child = foldersAPI.listChildren(targetFolder.id)
@@ -1823,8 +1922,7 @@ export class ThoughtCollector {
         this._hideProgressToast()
         if (succeeded) {
             this._toast(`Uploaded ${succeeded} file${succeeded > 1 ? 's' : ''}${errors ? `, ${errors} failed` : ''}`)
-            this.currentFolder = foldersAPI.list().find(f => f.id === this.currentFolder.id)
-            this._render()
+            if (destination === this.currentFolder && this.view === 'files') this._render()
         }
         if (input.value !== undefined) input.value = ''
     }
@@ -1841,7 +1939,8 @@ export class ThoughtCollector {
 
     async _handleRootFolderUpload(input) {
         const allFiles = Array.from(input.files || [])
-        const mdFiles = allFiles.filter(f => f.name.endsWith('.md'))
+        const mdFiles = allFiles.filter(f => /\.md$/i.test(f.name) &&
+            !/(^|\/)\.(obsidian|trash)\//i.test(f.webkitRelativePath || ''))
         if (!mdFiles.length) {
             this._toast('No .md files found in selected folder(s)')
             if (input.value !== undefined) input.value = ''
@@ -1998,7 +2097,7 @@ export class ThoughtCollector {
                     <input type="text" id="move-menu-search" class="move-menu-search" placeholder="Search folders...">
                     <div class="move-menu-list">${rootOption}${folderItems}</div>
                     <div class="move-menu-actions">
-                        <button class="modal-btn modal-cancel">CANCEL</button>
+                        <button class="modal-btn modal-cancel">Cancel</button>
                     </div>
                 </div>
             `
@@ -2120,11 +2219,19 @@ export class ThoughtCollector {
     }
 
     async _promptNewFile() {
-        const title = await this._showModal({ type: 'input', title: 'NEW FILE', placeholder: 'File title...' })
-        if (!title) return
-        filesAPI.create(this.currentFolder.id, title)
-            .then(file => this._openFile(file))
-            .catch(err => this._toast(`Error: ${err.message}`))
+        if ((this.editorDirty || this._saving) && !await this._leaveEditor()) return
+        const folders = foldersAPI.list()
+        const origin = this.currentFile
+        const selected = this.currentFolder || folders.find(f => f.id === this._recent[0]?.folderId) || folders[0]
+        const result = await this._showModal({
+            type: 'input', title: 'New note', placeholder: 'Note title', folders, selected,
+        })
+        if (!result || origin !== this.currentFile) return
+        try {
+            const folder = folders.find(f => f.id === result.folderId) || await foldersAPI.create('Notes')
+            const file = await filesAPI.create(folder.id, result.title)
+            if (origin === this.currentFile) this._openFile(file, folder, '', true)
+        } catch (err) { this._toast(err.message) }
     }
 
     async _deleteFile(fileId) {
@@ -2155,16 +2262,24 @@ export class ThoughtCollector {
     // graph. Each one replaces the editor's DOM, so the guard belongs here
     // rather than at the call sites: only three of ten used to carry it, and
     // the rest silently threw away whatever was unsaved.
-    async _openFile(file) {
-        if (this.editorDirty && this.currentFile && this.currentFile.id !== file.id) {
-            const keep = await this._showModal({
-                type: 'confirm',
-                title: 'UNSAVED CHANGES',
-                message: `Save "${this.currentFile.title}" before opening "${file.title}"?`,
-            })
-            if (keep) {
-                try { await this.flushSave() } catch { /* queued for retry */ }
-            }
+    async _openFile(file, folder = this.currentFolder, fragment = '', writing = false) {
+        if (!folder || !file) return
+        if ((this.editorDirty || this._saving) && !this._restoring) {
+            if (this.currentFile?.id === file.id) { this._closeDrawer(); return }
+            if (!await this._leaveEditor()) return
+        }
+        // Search results are snapshots. Always use the current record.
+        file = folder.files.find(f => f.id === file.id)
+        if (!file) { this._toast('Note no longer available'); return }
+        this.currentFolder = folder
+        const request = this._opening = Symbol()
+        this._saving = false
+        this._savePromise = null
+        this._saveAgain = false
+        const show = () => {
+            this._renderEditor(writing)
+            if (writing) this.container.querySelector('#file-content')?.focus()
+            if (fragment) this._jumpToSection(fragment)
         }
         // The autosave armed for the note we are leaving must not fire against
         // the one we are opening.
@@ -2181,23 +2296,24 @@ export class ThoughtCollector {
         // pulled down by the background prefetch — can be filled in from the
         // persistent cache synchronously, so the editor paints on this frame
         // instead of showing a spinner while the network answers.
-        if (!file.contentLoaded) filesAPI.peekCached(this.currentFolder.id, file.id)
+        filesAPI.peekCached(this.currentFolder.id, file.id)
 
         // Called if the cloud copy turns out to differ from what we rendered.
         const applyFresh = (loaded) => {
             if (this.view !== 'editor' || !this.currentFile || this.currentFile.id !== file.id) return
-            if (this.editorDirty) return
+            if (request !== this._opening || this.editorDirty) return
             this.currentFile = loaded
             const contentArea = this.container.querySelector('#file-content')
             const preview = this.container.querySelector('#editor-preview')
-            if (contentArea) {
+            if (contentArea && contentArea.value !== loaded.content) {
                 contentArea.value = loaded.content || ''
-                if (preview) this._renderPreview(preview, contentArea.value)
+                this._lines?.update()
+                if (preview && this.container.querySelector('#editor-zone')?.dataset.mode !== 'edit') this._renderPreview(preview, contentArea.value)
             }
         }
 
         if (file.contentLoaded) {
-            this._renderEditor()
+            show()
             // Still revalidate against the cloud so edits from another device land.
             // The resolved record matters as much as the onFresh callback: when
             // the body is fetched rather than served from cache, loadContent
@@ -2212,12 +2328,13 @@ export class ThoughtCollector {
 
             filesAPI.loadContent(this.currentFolder.id, file.id, applyFresh)
                 .then(loaded => {
-                    if (this.view === 'editor' && this.currentFile.id === file.id) {
+                    if (request === this._opening && this.view === 'editor' && this.currentFile?.id === file.id) {
                         this.currentFile = loaded
-                        this._renderEditor()
+                        show()
                     }
                 })
                 .catch(err => {
+                    if (request !== this._opening || this.view !== 'editor' || this.currentFile?.id !== file.id) return
                     if (err && err.code === 'app/file-missing') {
                         filesAPI.forgetLocal(this.currentFolder.id, file.id)
                         this.currentFolder = foldersAPI.list().find(f => f.id === this.currentFolder.id)
@@ -2232,7 +2349,7 @@ export class ThoughtCollector {
                     // loaded with a blank body outlives the session — it is
                     // written to local meta — and the next save or move would
                     // then copy that blank over the real note in the cloud.
-                    if (this.view === 'editor' && this.currentFile.id === file.id) {
+                    if (request === this._opening && this.view === 'editor' && this.currentFile?.id === file.id) {
                         this._renderLoadFailed(file, err)
                     }
                     this._toast(`Load error: ${err.message}`)
@@ -2263,21 +2380,19 @@ export class ThoughtCollector {
     }
 
     // ── Editor view ───────────────────────────────────────────
-    _renderEditor() {
+    _renderEditor(writing = false) {
         const file = this.currentFile
         const folder = this.currentFolder
         // Any repaint of the editor — a move elsewhere in the tree, a settings
         // change — must honour the same rule as the first one: without a body
         // we know to be the note's own, there is nothing safe to edit.
         if (!file.contentLoaded) { this._renderLoadFailed(file); return }
-        const mode = this._isMobile() ? 'edit' : this.editorMode
+        const mode = this._isMobile() || (writing && this.editorMode === 'preview') ? 'edit' : this.editorMode
         const autosaveChecked = this.autosave ? 'checked' : ''
 
         const modeButtons = `
             <div class="mode-toggle" id="mode-toggle">
-                ${!this._isMobile() ? `
                 <button class="mode-btn ${mode === 'split' ? 'active' : ''}" data-mode="split" title="Split view" aria-pressed="${mode === 'split'}">Split</button>
-                ` : ''}
                 <button class="mode-btn ${mode === 'edit' ? 'active' : ''}" data-mode="edit" title="Edit only" aria-pressed="${mode === 'edit'}">Edit</button>
                 <button class="mode-btn ${mode === 'preview' ? 'active' : ''}" data-mode="preview" title="Preview only" aria-pressed="${mode === 'preview'}">Preview</button>
             </div>
@@ -2304,7 +2419,7 @@ export class ThoughtCollector {
                         ${modeButtons}
                         <label class="autosave-toggle" title="Toggle autosave">
                             <input type="checkbox" id="autosave-check" ${autosaveChecked}>
-                            <span class="autosave-label">AUTO</span>
+                            <span class="autosave-label">Auto</span>
                         </label>
                         <button class="cyber-btn compact-btn" id="pdf-btn" title="Export as PDF">
                             <span class="btn-text">PDF</span>
@@ -2314,7 +2429,7 @@ export class ThoughtCollector {
                             <span class="btn-text">Focus</span>
                             <span class="btn-glow"></span>
                         </button>
-                        <button class="cyber-btn compact-btn" id="star-btn" title="Star this note">
+                        <button class="cyber-btn compact-btn" id="star-btn" title="Star this note" aria-label="Star this note" aria-pressed="${this._starred.has(file.id)}">
                             <span class="btn-text">${this._starred.has(file.id) ? '&#9733;' : '&#9734;'}</span>
                             <span class="btn-glow"></span>
                         </button>
@@ -2330,17 +2445,17 @@ export class ThoughtCollector {
                             <span class="btn-text">?</span>
                             <span class="btn-glow"></span>
                         </button>
-                        <span class="save-status" id="save-status"></span>
+                        <span class="save-status" id="save-status" role="status"></span>
                         <button class="cyber-btn compact-btn" id="save-btn">
                             <span class="btn-text">Save</span>
                             <span class="btn-glow"></span>
                         </button>
                         <div class="editor-actions-menu-wrap">
-                            <button class="editor-actions-menu-btn" id="editor-menu-btn" title="More" aria-label="More editor actions" aria-expanded="false" aria-controls="editor-actions-menu">&#8942;</button>
+                            <button class="editor-actions-menu-btn" id="editor-menu-btn" title="More" aria-label="More editor actions" aria-expanded="false" aria-controls="editor-actions-menu">${icon('Ellipsis')}</button>
                             <div class="editor-actions-menu hidden" id="editor-actions-menu">
                                 <button class="menu-item" data-action="pdf">Export PDF</button>
                                 <button class="menu-item" data-action="focus">Focus mode</button>
-                                <button class="menu-item" data-action="star">Star note</button>
+                                <button class="menu-item" data-action="star">${this._starred.has(file.id) ? 'Unstar note' : 'Star note'}</button>
                                 <button class="menu-item" data-action="outline">Toggle outline</button>
                                 <button class="menu-item" data-action="backlinks">Toggle backlinks</button>
                                 <button class="menu-item" data-action="shortcuts">Shortcuts</button>
@@ -2380,12 +2495,17 @@ export class ThoughtCollector {
                 </div>
                 <div class="editor-body">
                     <div class="editor-pane">
-                        <textarea
-                            id="file-content"
-                            class="cyber-textarea editor-textarea"
-                            placeholder="Start writing..."
-                            aria-label="Note content"
-                        ></textarea>
+                        <div class="source-column">
+                            <div class="line-measure" aria-hidden="true"></div>
+                            <div class="line-band" aria-hidden="true"></div>
+                            <textarea
+                                id="file-content"
+                                class="cyber-textarea editor-textarea"
+                                placeholder="Start writing..."
+                                aria-label="Note content"
+                            ></textarea>
+                            <div class="line-gutter" aria-hidden="true"></div>
+                        </div>
                     </div>
                     <div class="editor-divider"></div>
                     <div class="preview-pane">
@@ -2400,6 +2520,7 @@ export class ThoughtCollector {
                         <span class="read-time" id="read-time">${readTime} min read</span>
                     </div>
                     <div class="editor-footer-right">
+                        <button type="button" class="cursor-position" title="Go to line">Ln 1, Col 1</button>
                         <button class="editor-hint-btn" id="heading-jump-btn" title="Jump to heading">Headings</button>
                         <span class="editor-hint">ESC to go back</span>
                     </div>
@@ -2447,7 +2568,8 @@ export class ThoughtCollector {
         // Assigned rather than written into the markup: a title containing a
         // quote would come back truncated at that quote, and the next save
         // writes the truncation back as the note's real name.
-        titleInput.value = file.title || ''
+        titleInput.value = this._liveTitle ?? file.title ?? ''
+        this._liveTitle = null
         // A re-render triggered from inside the editor (a new folder, an
         // import, a sidebar drop) rebuilds this textarea. Repainting it from
         // the last SAVED body would silently revert whatever is unsaved, so
@@ -2455,16 +2577,35 @@ export class ThoughtCollector {
         const carried = this.editorDirty && this._liveBody != null ? this._liveBody : null
         contentArea.value = carried != null ? carried : (file.content || '')
         this._liveBody = null
-        this._renderPreview(preview, contentArea.value)
+        const positionBtn = editorZone.querySelector('.cursor-position')
+        this._lines = attachLines(contentArea, positionBtn)
+        positionBtn.addEventListener('click', () => this._goToLine(contentArea))
+        if (mode !== 'edit') this._renderPreview(preview, contentArea.value)
 
+        this._onWindow('resize', () => {
+            if (this._isMobile() && editorZone.dataset.mode === 'split') {
+                editorZone.dataset.mode = 'edit'
+                editorZone.querySelectorAll('.mode-btn').forEach(btn => {
+                    btn.classList.toggle('active', btn.dataset.mode === 'edit')
+                    btn.setAttribute('aria-pressed', String(btn.dataset.mode === 'edit'))
+                })
+            }
+        })
         // Autosave toggle
         autosaveChk.addEventListener('change', () => {
             this.autosave = autosaveChk.checked
+            clearTimeout(this._autosaveTimer)
+            if (this.editorDirty && this.autosave) this.container.querySelector('#save-btn')?.click()
+            const check = this.container.querySelector('#autosave-check')
+            if (check) check.checked = this.autosave
             localStorage.setItem(AUTOSAVE_KEY, this.autosave)
         })
 
         // PDF export
-        pdfBtn.addEventListener('click', () => this._exportPDF(titleInput.value, preview))
+        pdfBtn.addEventListener('click', () => {
+            if (editorZone.dataset.mode === 'edit') this._renderPreview(preview, contentArea.value)
+            this._exportPDF(titleInput.value, preview)
+        })
 
         // Focus mode toggle
         focusBtn.addEventListener('click', () => this._toggleFocusMode(editorZone))
@@ -2478,6 +2619,10 @@ export class ThoughtCollector {
         // Star/favorite toggle
         starBtn.addEventListener('click', () => {
             this._toggleStar(file.id)
+            starBtn.setAttribute('aria-pressed', String(this._starred.has(file.id)))
+            const dot = this.container.querySelector('.sidebar-file-dot.active .sidebar-dot-icon')
+            if (dot) dot.innerHTML = icon(this._starred.has(file.id) ? 'Star' : 'FileText')
+            this.container.querySelector('[data-action="star"]').textContent = this._starred.has(file.id) ? 'Unstar note' : 'Star note'
             starBtn.querySelector('.btn-text').innerHTML = this._starred.has(file.id) ? '&#9733;' : '&#9734;'
         })
 
@@ -2501,17 +2646,12 @@ export class ThoughtCollector {
         const editorBack = this.container.querySelector('#editor-back-btn')
         if (editorBack) {
             editorBack.addEventListener('click', async () => {
-                if (this._saving) { this._toast('Please wait — save in progress...'); return }
-                if (this.editorDirty) {
-                    const ok = await this._showModal({ type: 'confirm', title: 'UNSAVED CHANGES', message: 'Leave without saving?' })
-                    if (!ok) return
-                }
-                this.editorDirty = false
+                if ((this.editorDirty || this._saving) && !await this._leaveEditor()) return
                 this._navigate('files', { replace: true })
             })
         }
 
-        // ── Editor actions overflow (kebab) menu — mobile ──
+        // ── Editor actions menu ──
         const editorMenuBtn = this.container.querySelector('#editor-menu-btn')
         const editorMenu = this.container.querySelector('#editor-actions-menu')
         if (editorMenuBtn && editorMenu) {
@@ -2526,7 +2666,7 @@ export class ThoughtCollector {
                     editorMenuBtn.setAttribute('aria-expanded', 'false')
                 }
             })
-            // Menu items delegate to the real (mobile-hidden) action buttons
+            // Both layouts use the same action handlers.
             const delegate = { pdf: pdfBtn, focus: focusBtn, star: starBtn, outline: outlineBtn, backlinks: backlinksBtn, shortcuts: shortcutsBtn }
             editorMenu.querySelectorAll('.menu-item').forEach(item => {
                 item.addEventListener('click', () => {
@@ -2594,15 +2734,19 @@ export class ThoughtCollector {
             // Checkbox click in preview → sync to editor
             if (e.target.type === 'checkbox') {
                 e.preventDefault()
+                if (this._previewSource !== contentArea.value) {
+                    this._renderPreview(preview, contentArea.value)
+                    return
+                }
                 this._syncCheckboxToEditor(e.target, contentArea)
                 return
             }
-            if (editorZone.dataset.mode === 'preview') this._setEditorMode('edit', editorZone)
+
         })
 
         // Click in preview → jump to editor position
         preview.addEventListener('mouseup', (e) => {
-            if (e.target.type === 'checkbox') return
+            if (e.target.closest('input,button,a,summary,.embed-block') || window.getSelection()?.toString()) return
             if (editorZone.dataset.mode === 'split') {
                 this._syncPreviewClickToEditor(e, preview, contentArea)
             }
@@ -2625,25 +2769,26 @@ export class ThoughtCollector {
 
         const markDirty = () => {
             this.editorDirty = true
-            saveStatus.textContent = 'unsaved'
+            saveStatus.textContent = 'Unsaved'
             saveStatus.className = 'save-status unsaved'
         }
 
-        titleInput.addEventListener('input', markDirty)
-        contentArea.addEventListener('input', () => {
+        const edited = () => {
             markDirty()
-            updateStats()
             clearTimeout(this._previewTimer)
             this._previewTimer = setTimeout(() => {
-                this._renderPreview(preview, contentArea.value)
+                updateStats()
+                if (editorZone.dataset.mode !== 'edit') this._renderPreview(preview, contentArea.value)
                 if (this._outlineOpen) this._updateOutlinePanel()
-            }, 100)
+            }, contentArea.textLength > 100000 ? 350 : 100)
             // Schedule autosave
             if (this.autosave) {
                 clearTimeout(this._autosaveTimer)
                 this._autosaveTimer = setTimeout(() => doSave(), this._isMobile() ? 1000 : 2000)
             }
-        })
+        }
+        titleInput.addEventListener('input', edited)
+        contentArea.addEventListener('input', edited)
 
         // Obsidian-style editor key behaviors
         contentArea.addEventListener('keydown', (e) => {
@@ -2659,16 +2804,15 @@ export class ThoughtCollector {
             // A save requested while one is in flight used to be dropped on the
             // floor. Remember it and run it when the current one lands, or the
             // keystrokes typed during a slow save were never written.
-            if (this._saving) { this._saveAgain = true; return }
+            if (this._saving) { this._saveAgain = true; return this._savePromise }
+            clearTimeout(this._autosaveTimer)
             this._saving = true
             this._saveAgain = false
             saveBtn.disabled = true
             saveBtn.querySelector('.btn-text').textContent = 'Saving...'
-            saveStatus.textContent = 'saving...'
+            saveStatus.textContent = ''
             saveStatus.className = 'save-status unsaved'
 
-            // Show saving overlay to prevent accidental navigation
-            this._showSavingOverlay()
 
             // Snapshot what we are actually writing. Anything typed after this
             // point is still unsaved, so the dirty flag must survive.
@@ -2676,7 +2820,8 @@ export class ThoughtCollector {
             const sentTitle = titleInput.value
             const sentFileId = file.id
 
-            filesAPI.update(folder.id, file.id, {
+            this._savingTitle = sentTitle !== file.title
+            const upload = filesAPI.update(folder.id, file.id, {
                 title: sentTitle,
                 content: sentContent,
             })
@@ -2685,28 +2830,46 @@ export class ThoughtCollector {
                     // Adopting the result then pointed this.currentFile at the
                     // note they had just left.
                     const stillHere = this.view === 'editor' && this.currentFile?.id === sentFileId
-                    if (!stillHere) return
+                    if (!stillHere || !contentArea.isConnected) return
                     this.currentFile = updated
+                    pushHash(folder.path, fileSlugOf(updated), { replace: true })
+                    this.container.querySelector('#breadcrumb').innerHTML = this._buildBreadcrumb()
+                    const active = this.container.querySelector('.sidebar-file-dot.active')
+                    if (active) {
+                        active.title = updated.title
+                        active.querySelector('.sidebar-dot-name').textContent = updated.title
+                    }
                     if (contentArea.value === sentContent && titleInput.value === sentTitle) {
                         this.editorDirty = false
-                        saveStatus.textContent = 'saved'
+                        saveStatus.textContent = 'Saved'
                         saveStatus.className = 'save-status saved'
                         setTimeout(() => { if (!this.editorDirty) saveStatus.textContent = '' }, 2000)
                     }
                 })
-                .catch(err => this._toast(`Save error: ${err.message}`))
+                .catch(err => {
+                    if (!contentArea.isConnected) return
+                    const queued = offlineQueue.contains(file.path, sentContent)
+                    saveStatus.textContent = queued ? 'Queued' : 'Save failed'
+                    if (queued && sentTitle === file.title && contentArea.value === sentContent &&
+                        titleInput.value === sentTitle && contentArea.isConnected) this.editorDirty = false
+                    this._toast(queued && sentTitle === file.title ? (isGuest ? 'Local save pending. Check your browser storage.' : 'Saved locally. Will retry sync.') : `Save error: ${err.message}`)
+                })
                 .finally(() => {
+                    if (this._savePromise !== upload) return
                     this._saving = false
                     saveBtn.disabled = false
                     saveBtn.querySelector('.btn-text').textContent = 'Save'
-                    this._hideSavingOverlay()
-                    if (this._saveAgain && this.view === 'editor' && this.currentFile?.id === sentFileId) {
+                    this._savePromise = null
+                    if (this._saveAgain && this.view === 'editor' && this.editorDirty) {
                         this._saveAgain = false
-                        doSave()
+                        return this._saveCurrent()
                     }
                 })
+            this._savePromise = upload
+            return upload
         }
-
+        if (carried != null) edited()
+        this._saveCurrent = doSave
         saveBtn.addEventListener('click', doSave)
 
         const handleSaveKey = (e) => {
@@ -2904,7 +3067,10 @@ export class ThoughtCollector {
     _handleFormatShortcuts(e, textarea, markDirty, preview) {
         if (!(e.metaKey || e.ctrlKey)) return
         const key = e.key.toLowerCase()
-        if (key === 'b') {
+        if (key === 'g' && !e.shiftKey && !e.altKey) {
+            e.preventDefault()
+            this._goToLine(textarea)
+        } else if (key === 'b') {
             e.preventDefault()
             this._applyFormat('bold', textarea)
             markDirty()
@@ -3096,6 +3262,8 @@ export class ThoughtCollector {
         const isActive = shell.classList.contains('focus-mode')
         const btn = this.container.querySelector('#focus-btn')
         if (btn) btn.querySelector('.btn-text').textContent = isActive ? 'Exit Focus' : 'Focus'
+        const item = shell.querySelector('[data-action="focus"]')
+        if (item) item.textContent = isActive ? 'Exit focus mode' : 'Focus mode'
     }
 
     // ── Keyboard Shortcuts Panel ──────────────────────────────
@@ -3106,7 +3274,8 @@ export class ThoughtCollector {
             { keys: `${mod}+S`, desc: 'Save' },
             { keys: `${mod}+P`, desc: 'Command palette' },
             { keys: `${mod}+O`, desc: 'Quick switcher' },
-            { keys: `${mod}+G`, desc: 'Graph view' },
+            { keys: `${mod}+G`, desc: 'Graph view outside the editor' },
+            { keys: `${mod}+G`, desc: 'Go to line while writing' },
             { keys: `${mod}+B`, desc: 'Bold' },
             { keys: `${mod}+I`, desc: 'Italic' },
             { keys: `${mod}+K`, desc: 'Insert link' },
@@ -3193,7 +3362,7 @@ export class ThoughtCollector {
                     </div>
                     <div class="settings-divider"></div>
                     <div class="settings-row">
-                        <label class="settings-label" for="settings-autologout">Auto-logout on inactivity</label>
+                        <label class="settings-label" for="settings-autologout">${isGuest ? 'Leave guest mode on inactivity' : 'Auto-logout on inactivity'}</label>
                         <label class="settings-toggle">
                             <input type="checkbox" id="settings-autologout" ${this.autologout ? 'checked' : ''} />
                             <span class="settings-toggle-slider"></span>
@@ -3231,6 +3400,10 @@ export class ThoughtCollector {
 
         autosaveChk.addEventListener('change', () => {
             this.autosave = autosaveChk.checked
+            clearTimeout(this._autosaveTimer)
+            if (this.editorDirty && this.autosave) this.container.querySelector('#save-btn')?.click()
+            const check = this.container.querySelector('#autosave-check')
+            if (check) check.checked = this.autosave
             localStorage.setItem(AUTOSAVE_KEY, this.autosave)
             this._toast(`Autosave ${this.autosave ? 'on' : 'off'}`)
         })
@@ -3267,13 +3440,7 @@ export class ThoughtCollector {
     // ── Heading Jump Navigation ───────────────────────────────
     _showHeadingJump(textarea) {
         const lines = textarea.value.split('\n')
-        const headings = []
-        lines.forEach((line, i) => {
-            const match = line.match(/^(#{1,6})\s+(.+)/)
-            if (match) {
-                headings.push({ level: match[1].length, text: match[2], lineIndex: i })
-            }
-        })
+        const { headings } = parseNote(textarea.value)
 
         if (!headings.length) {
             this._toast('No headings found')
@@ -3309,6 +3476,7 @@ export class ThoughtCollector {
         overlay.querySelectorAll('.heading-item').forEach(btn => {
             btn.addEventListener('click', () => {
                 const h = headings[parseInt(btn.dataset.idx)]
+                this.container.querySelector(`[data-heading][data-line="${h.lineIndex}"]`)?.scrollIntoView({ block: 'start' })
                 let pos = 0
                 for (let i = 0; i < h.lineIndex; i++) pos += lines[i].length + 1
                 textarea.focus()
@@ -3333,38 +3501,27 @@ export class ThoughtCollector {
         return { lineStart, lineEnd }
     }
 
-    // Scroll a textarea so the character at `pos` sits mid-viewport.
-    // Measured with a mirror element rather than counting "\n" times a line
-    // height: in a soft-wrapped note one logical line can occupy many visual
-    // rows, so the arithmetic version landed further off the more the note
-    // wrapped — which is why jumping to a search hit showed the wrong place.
+    async _goToLine(textarea) {
+        const offsets = lineOffsets(textarea.value)
+        const value = await this._showModal({
+            type: 'input', title: 'Go to line', placeholder: `Line number (1–${offsets.length})`,
+            confirmLabel: 'Go', inputMode: 'numeric',
+        })
+        if (!value || !textarea.isConnected) return
+        const pos = offsets[Number(value) - 1]
+        if (!/^\d+$/.test(value) || pos == null) {
+            this._toast(`Enter a line from 1 to ${offsets.length}`)
+            return
+        }
+        textarea.focus({ preventScroll: true })
+        textarea.setSelectionRange(pos, pos)
+        this._scrollTextareaTo(textarea, pos)
+    }
+
     _scrollTextareaTo(textarea, pos) {
-        let mirror = this._scrollMirror
-        if (!mirror) {
-            mirror = document.createElement('div')
-            mirror.setAttribute('aria-hidden', 'true')
-            mirror.style.cssText =
-                'position:absolute;visibility:hidden;pointer-events:none;' +
-                'left:-9999px;top:0;white-space:pre-wrap;word-wrap:break-word;overflow-wrap:break-word;'
-            document.body.appendChild(mirror)
-            this._scrollMirror = mirror
-        }
-        const cs = getComputedStyle(textarea)
-        for (const prop of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing',
-            'lineHeight', 'textTransform', 'textIndent', 'paddingTop', 'paddingRight',
-            'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth',
-            'borderBottomWidth', 'borderLeftWidth', 'boxSizing', 'tabSize', 'wordSpacing']) {
-            mirror.style[prop] = cs[prop]
-        }
-        mirror.style.width = cs.width
-        // A trailing newline collapses without something after it to hold the box open.
-        mirror.textContent = textarea.value.slice(0, pos) || ''
-        const marker = document.createElement('span')
-        marker.textContent = '\u200b'
-        mirror.appendChild(marker)
-        const offset = marker.offsetTop
-        const target = offset - textarea.clientHeight / 2
-        textarea.scrollTop = Math.max(0, Math.min(target, textarea.scrollHeight - textarea.clientHeight))
+        if (!this._lines || !textarea.clientWidth) return
+        const row = this._lines.position(pos)
+        textarea.scrollTop = row.top + (row.height - textarea.clientHeight) / 2
     }
 
     // ── The one way this file is allowed to edit the textarea ──────
@@ -3735,7 +3892,7 @@ export class ThoughtCollector {
     // ── In-memory render normalization (NEVER mutates the file) ─────
     // Converts mixed tab/2-space/4-space list indentation into canonical
     // space-based indentation sized to each parent's content column, so
-    // `marked` nests reliably. Code fences and YAML frontmatter pass verbatim.
+    // `Markdown` nests reliably. Code fences and YAML frontmatter pass verbatim.
     _normaliseIndentForRender(md) {
         if (!md) return md
         const EOL = md.includes('\r\n') ? '\r\n' : '\n'
@@ -3758,7 +3915,7 @@ export class ThoughtCollector {
 
             const { cols, rest } = this._measureCols(raw, TAB)
             // Two trailing spaces are Markdown's hard line break. Trimming them
-            // here, before marked ever saw them, silently joined the lines the
+            // here, before Markdown ever saw them, silently joined the lines the
             // user had deliberately broken.
             const hardBreak = /  +$/.test(rest) && rest.trim() !== ''
             const keep = t => t.replace(/[ \t]+$/, '') + (hardBreak ? '  ' : '')
@@ -3828,45 +3985,16 @@ export class ThoughtCollector {
         return out.join(EOL)
     }
 
-    // Run `fn` over the prose of `md` only. Fenced code blocks pass through
-    // untouched and inline code spans are parked on placeholders, so a rule that
-    // spans lines still sees the prose around them as one piece of text. The
-    // passes below are plain global regexes: without this, `#include`, a CSS
-    // colour, `a == b` or a Windows path inside a code block is rewritten into
-    // markup, and since `marked` escapes code the reader sees that markup
-    // verbatim where their code should be.
-    _outsideCode(md, fn) {
-        const lines = md.split('\n')
-        const mask = this._fenceMask(lines)
-        const out = []
-        let run = []
-        const flush = () => {
-            if (!run.length) return
-            const spans = []
-            const parked = run.join('\n').replace(/`+[^`\n]*`+/g, (m) => {
-                spans.push(m)
-                return `\u0000${spans.length - 1}\u0000`
+    _mdToHtml(str, docId) {
+        try {
+            const result = parseNote(this._normaliseIndentForRender(str || ''), true, docId)
+            return DOMPurify.sanitize(result.html, {
+                USE_PROFILES: { html: true },
+                FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed', 'link', 'meta', 'base'],
             })
-            out.push(fn(parked).replace(/\u0000(\d+)\u0000/g, (_, i) => spans[+i]))
-            run = []
+        } catch {
+            return `<p>Preview unavailable. Showing source.</p><pre>${this._esc(str)}</pre>`
         }
-        for (let i = 0; i < lines.length; i++) {
-            if (mask[i]) { flush(); out.push(lines[i]) }
-            else run.push(lines[i])
-        }
-        flush()
-        return out.join('\n')
-    }
-
-    // Shared markdown→HTML pipeline (indent fix FIRST, then math, then Obsidian preprocess).
-    _mdToHtml(str) {
-        let s = this._normaliseIndentForRender(str || '')
-        s = this._outsideCode(s, t => this._preprocessMarkdown(this._normaliseMath(t)))
-        if (typeof marked === 'undefined') return this._esc(s)
-        return DOMPurify.sanitize(marked.parse(s), {
-            USE_PROFILES: { html: true },
-            FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed', 'link', 'meta', 'base'],
-        })
     }
 
     // ── Obsidian-style editor keydown behaviors ────────────────
@@ -4063,7 +4191,7 @@ export class ThoughtCollector {
 
             if (isListLine) {
                 // Markdown only nests a list item one level below its previous
-                // sibling. Indenting further produces a list `marked` refuses to
+                // sibling. Indenting further produces a list `Markdown` refuses to
                 // nest, which is what made sub-bullets "not connect" in the
                 // preview — so refuse the keystroke instead of writing a
                 // structure that can't render.
@@ -4228,7 +4356,7 @@ export class ThoughtCollector {
         const allAreType = relevant.length > 0 && relevant.every(ln => typeRe.test(ln))
         // One counter per indent column. A single counter running through the
         // whole selection gives a nested item its parent's next number, and
-        // `marked` then starts the nested list at that number instead of at 1.
+        // `Markdown` then starts the nested list at that number instead of at 1.
         const counters = new Map()
         const newLines = blines.map((ln, idx) => {
             if (mask[idx] || ln.trim() === '') return ln
@@ -4400,16 +4528,12 @@ export class ThoughtCollector {
 
             selectedIdx = 0
             const rect = textarea.getBoundingClientRect()
-            // Position near cursor
-            const textBefore = textarea.value.slice(0, textarea.selectionStart)
-            const lines = textBefore.split('\n')
-            const lineNum = lines.length - 1
-            const lineHeight = parseFloat(getComputedStyle(textarea).lineHeight) || 24
-            const top = rect.top + (lineNum * lineHeight) - textarea.scrollTop + lineHeight + 4
-            const left = rect.left + 16
-
-            dropdown.style.top = `${Math.min(top, window.innerHeight - 200)}px`
-            dropdown.style.left = `${Math.min(left, window.innerWidth - 260)}px`
+            // Use the same wrapped row and gutter measurements as navigation.
+            const cursor = this._lines.position(textarea.selectionStart)
+            const top = rect.top + cursor.top - textarea.scrollTop + cursor.height + 4
+            const left = rect.left + cursor.left - textarea.scrollLeft
+            dropdown.style.top = `${Math.max(0, Math.min(top, window.innerHeight - 200))}px`
+            dropdown.style.left = `${Math.max(0, Math.min(left, window.innerWidth - 260))}px`
 
             this._wikilinkOpen = true
             render()
@@ -4452,7 +4576,8 @@ export class ThoughtCollector {
             const segment = val.slice(pos, lineEnd === -1 ? val.length : lineEnd)
             const rel = segment.indexOf(']]')
             const endPos = (rel !== -1 && !segment.slice(0, rel).includes('[')) ? pos + rel + 2 : pos
-            const replacement = `[[${file.title}]]`
+            const duplicate = this._getAllFiles().some(f => f.id !== file.id && f.title.toLowerCase() === file.title.toLowerCase())
+            const replacement = duplicate ? `[[${file.path.slice(0, -3)}|${file.title}]]` : `[[${file.title}]]`
             this._applyEdit(textarea, openBracket, endPos, replacement)
             markDirty()
             this._renderPreview(preview, textarea.value)
@@ -4508,6 +4633,7 @@ export class ThoughtCollector {
         // would shift every index past the embed.
         const root = checkbox.closest('.editor-preview')
         if (!root || checkbox.closest('.embed-block')) return
+        const sourceLine = checkbox.dataset?.taskLine
         const boxes = Array.from(root.querySelectorAll('input[type="checkbox"]'))
             .filter(cb => !cb.closest('.embed-block'))
         const nth = boxes.indexOf(checkbox)
@@ -4525,7 +4651,7 @@ export class ThoughtCollector {
             if (mask[i]) continue
             const m = lines[i].match(taskRe)
             if (!m) continue
-            if (++seen !== nth) continue
+            if (sourceLine != null ? i !== Number(sourceLine) : ++seen !== nth) continue
             const lineStart = lines.slice(0, i).reduce((n, ln) => n + ln.length + 1, 0)
             const currentlyChecked = m[2].toLowerCase() === 'x'
             const caret = textarea.selectionStart
@@ -4547,6 +4673,15 @@ export class ThoughtCollector {
 
     // ── Click in preview → jump to matching text in editor ────
     _syncPreviewClickToEditor(e, preview, textarea) {
+        const mapped = e.target.closest('[data-line]')
+        if (mapped) {
+            const lines = textarea.value.split('\n')
+            const pos = lines.slice(0, Number(mapped.dataset.line)).reduce((n, line) => n + line.length + 1, 0)
+            textarea.focus()
+            textarea.setSelectionRange(pos, pos)
+            this._scrollTextareaTo(textarea, pos)
+            return
+        }
         const target = e.target.closest('p, h1, h2, h3, h4, h5, h6, li, blockquote, td')
         if (!target) return
         // Get the plain text of the clicked element (truncated for search)
@@ -4686,32 +4821,14 @@ export class ThoughtCollector {
         return files
     }
 
-    _findFileByTitle(title) {
-        const lower = title.toLowerCase().trim()
-        const allFiles = this._getAllFiles()
-        return allFiles.find(f => f.title.toLowerCase() === lower)
-            || allFiles.find(f => f.path.replace(/\.md$/, '').split('/').pop().replace(/-/g, ' ').toLowerCase() === lower)
-    }
-
     _getBacklinks(currentFile) {
         if (!currentFile) return []
-        const title = currentFile.title.toLowerCase()
-        const allFiles = this._getAllFiles()
-        const backlinks = []
-        for (const f of allFiles) {
-            if (f.id === currentFile.id) continue
-            const content = f.content || ''
-            // Match [[title]] or [[title|alias]]
-            const wikiRe = /\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g
-            let match
-            while ((match = wikiRe.exec(content)) !== null) {
-                if (match[1].trim().toLowerCase() === title) {
-                    backlinks.push(f)
-                    break
-                }
-            }
-        }
-        return backlinks
+        const files = this._getAllFiles()
+        const resolve = noteIndex(files)
+        return files.filter(f => f.id !== currentFile.id && [...parseNote(f.content).links].some(target => {
+            const matches = resolve(target, f)
+            return matches.length === 1 && matches[0].id === currentFile.id
+        }))
     }
 
     // ── Star/favorite files ──────────────────────────────────────
@@ -4736,17 +4853,25 @@ export class ThoughtCollector {
             { name: 'Quick Switcher: Open file...', key: `${mod}+O`, action: () => this._showQuickSwitcher() },
             { name: 'Graph View: Show connections', key: `${mod}+G`, action: () => this._showGraphView() },
             { name: 'Settings', action: () => this._showSettingsPanel() },
-            { name: 'New File', action: () => { if (this.currentFolder) this._promptNewFile(); else this._toast('Open a folder first') } },
+            { name: 'New note', action: () => { this._promptNewFile() } },
             { name: 'New Folder', action: () => this._promptNewFolder(null) },
             { name: 'Import Obsidian Vault', action: () => this._triggerVaultImport() },
             { name: 'Toggle Focus Mode', action: () => { const z = this.container.querySelector('#editor-zone'); if (z) this._toggleFocusMode(z) } },
-            { name: 'Export as PDF', action: () => { const p = this.container.querySelector('#editor-preview'); const t = this.container.querySelector('#file-title'); if (p && t) this._exportPDF(t.value, p) } },
-            { name: 'Toggle Autosave', action: () => { this.autosave = !this.autosave; localStorage.setItem(AUTOSAVE_KEY, this.autosave); this._toast(`Autosave ${this.autosave ? 'on' : 'off'}`) } },
+            { name: 'Export as PDF', action: () => this.container.querySelector('#pdf-btn')?.click() },
+            { name: 'Toggle Autosave', action: () => {
+                const check = this.container.querySelector('#autosave-check')
+                if (check) check.click()
+                else {
+                    this.autosave = !this.autosave
+                    localStorage.setItem(AUTOSAVE_KEY, this.autosave)
+                }
+                this._toast(`Autosave ${this.autosave ? 'on' : 'off'}`)
+            } },
             { name: 'Toggle Outline Panel', action: () => { this._outlineOpen = !this._outlineOpen; this._updateOutlinePanel() } },
             { name: 'Toggle Backlinks Panel', action: () => { this._backlinksOpen = !this._backlinksOpen; this._updateBacklinksPanel() } },
             { name: 'Keyboard Shortcuts', key: `${mod}+/`, action: () => this._showShortcutsPanel() },
             ...THEMES.map(t => ({ name: `Theme: ${t.label}`, action: () => { this._applyTheme(t.id); this._syncThemePicker(t.id) } })),
-            { name: 'Log Out', action: () => this.container.querySelector('#logout-btn')?.click() },
+            { name: accountAction, action: () => this.container.querySelector('#logout-btn')?.click() },
         ]
 
         const overlay = document.createElement('div')
@@ -4780,10 +4905,12 @@ export class ThoughtCollector {
                     list.querySelectorAll('.command-palette-item').forEach((b, j) => b.classList.toggle('selected', j === i))
                 })
             })
+            if (!filtered.length) list.innerHTML = '<p class="outline-empty">No commands found</p>'
             return filtered
         }
 
-        const close = () => overlay.remove()
+        const close = () => { release(); overlay.remove() }
+        const release = this._trapModal(overlay, close)
         overlay.addEventListener('click', e => { if (e.target === overlay) close() })
 
         let filteredCommands = renderList()
@@ -4795,95 +4922,114 @@ export class ThoughtCollector {
         })
         input.addEventListener('keydown', e => {
             if (e.key === 'Escape') { e.stopPropagation(); close(); return }
-            if (e.key === 'ArrowDown') { e.preventDefault(); selectedIdx = (selectedIdx + 1) % filteredCommands.length; renderList(input.value) }
-            if (e.key === 'ArrowUp') { e.preventDefault(); selectedIdx = (selectedIdx - 1 + filteredCommands.length) % filteredCommands.length; renderList(input.value) }
-            if (e.key === 'Enter') { close(); if (filteredCommands[selectedIdx]) filteredCommands[selectedIdx].action() }
+            if (!filteredCommands.length) return
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault()
+                list.children[selectedIdx].classList.remove('selected')
+                selectedIdx = (selectedIdx + (e.key === 'ArrowUp' ? -1 : 1) + filteredCommands.length) % filteredCommands.length
+                list.children[selectedIdx].classList.add('selected')
+                list.children[selectedIdx].scrollIntoView({ block: 'nearest' })
+            }
+            if (e.key === 'Enter') { close(); filteredCommands[selectedIdx].action() }
         })
         input.focus()
     }
 
     // ── Quick Switcher ──────────────────────────────────────────
-    _showQuickSwitcher() {
-        const allFiles = this._getAllFiles()
+    _showQuickSwitcher(initial = '') {
         const overlay = document.createElement('div')
         overlay.className = 'modal-overlay command-palette-overlay'
         overlay.innerHTML = `
-            <div class="command-palette quick-switcher">
-                <input class="command-palette-input" placeholder="Search notes..." autofocus />
+            <div class="command-palette quick-switcher" role="dialog" aria-modal="true" aria-label="Search notes">
+                <div class="search-bar">${icon('Search')}<input class="command-palette-input" aria-label="Search notes" placeholder="Search titles, folders and cached text" autocomplete="off"><kbd>Esc</kbd></div>
                 <div class="command-palette-list"></div>
-            </div>
-        `
+                <div class="search-foot">↑ ↓ Select &nbsp; ↵ Open</div>
+            </div>`
         document.body.appendChild(overlay)
-
-        const input = overlay.querySelector('.command-palette-input')
+        const input = overlay.querySelector('input')
         const list = overlay.querySelector('.command-palette-list')
-        let selectedIdx = 0
-
-        const fuzzyMatch = (query, text) => {
-            const q = query.toLowerCase()
-            const t = text.toLowerCase()
-            if (!q) return true
-            let qi = 0
-            for (let ti = 0; ti < t.length && qi < q.length; ti++) {
-                if (t[ti] === q[qi]) qi++
-            }
-            return qi === q.length
+        const close = () => { release(); overlay.remove() }
+        const release = this._trapModal(overlay, close)
+        input.value = initial
+        const recent = new Map(this._recent.map((item, i) => [item.fileId, i]))
+        // Build once per search, not on every keystroke.
+        const candidates = () => this._getAllFiles().map(f => ({
+            ...f, text: f.content.toLowerCase(), name: f.title.toLowerCase(), pathKey: f.path.toLowerCase(),
+        }))
+        let files = candidates()
+        let rows, selected = 0
+        const select = i => {
+            if (!rows.length) return
+            list.children[selected]?.classList.remove('selected')
+            selected = (i + rows.length) % rows.length
+            const item = list.children[selected]
+            item.classList.add('selected')
+            item.scrollIntoView({ block: 'nearest' })
         }
-
-        const renderList = (filter = '') => {
-            let filtered
-            if (!filter) {
-                // Show recent files first, then starred, then all
-                const recentIds = new Set(this._recent.map(r => r.fileId))
-                const starredNotRecent = allFiles.filter(f => this._starred.has(f.id) && !recentIds.has(f.id))
-                const recent = this._recent.map(r => allFiles.find(f => f.id === r.fileId)).filter(Boolean)
-                const rest = allFiles.filter(f => !recentIds.has(f.id) && !this._starred.has(f.id))
-                filtered = [...recent, ...starredNotRecent, ...rest]
-            } else {
-                filtered = allFiles.filter(f => fuzzyMatch(filter, f.title) || fuzzyMatch(filter, f.folderPath + '/' + f.title))
+        const refresh = () => {
+            if (!overlay.isConnected) return
+            const q = input.value.trim().toLowerCase()
+            rows = []
+            for (const f of files) {
+                const name = f.name
+                let snippet = ''
+                let score = recent.get(f.id) ?? (this._starred.has(f.id) ? 12 : 15)
+                if (q) {
+                    if (name === q) score = 0
+                    else if (name.startsWith(q)) score = 1
+                    else if (name.includes(q)) score = 2
+                    else if (f.pathKey.includes(q)) score = 3
+                    else {
+                        const index = f.text.indexOf(q)
+                        if (index >= 0) {
+                            score = 4
+                            const start = Math.max(f.content.lastIndexOf('\n', index) + 1, index - 25)
+                            snippet = (start && f.content[start - 1] !== '\n' ? '…' : '') + f.content.slice(start, index + 70)
+                        } else {
+                            let j = 0
+                            for (const ch of name) if (ch === q[j]) j++
+                            if (j < q.length) continue
+                            score = 5
+                        }
+                    }
+                }
+                rows.push({ f, snippet, score })
             }
-            filtered = filtered.slice(0, 20)
-            selectedIdx = Math.min(selectedIdx, Math.max(0, filtered.length - 1))
-
-            list.innerHTML = filtered.map((f, i) => `
-                <button class="command-palette-item ${i === selectedIdx ? 'selected' : ''}" data-idx="${i}">
-                    <span class="command-name">
-                        ${this._starred.has(f.id) ? '<span class="star-icon">&#9733;</span> ' : ''}${this._esc(f.title)}
-                    </span>
+            rows.sort((a,b) => a.score - b.score)
+            rows = rows.slice(0, 50)
+            selected = 0
+            list.innerHTML = rows.map(({f, snippet}, i) => `
+                <button class="command-palette-item ${i === 0 ? 'selected' : ''}" data-idx="${i}">
+                    ${icon(this._starred.has(f.id) ? 'Star' : 'FileText')}
+                    <span class="command-name">${this._esc(f.title)}${snippet ? `<small>${this._esc(snippet)}</small>` : ''}</span>
                     <span class="command-key switcher-path">${this._esc(f.folderPath)}</span>
-                </button>
-            `).join('')
-
-            list.querySelectorAll('.command-palette-item').forEach((btn, i) => {
-                btn.addEventListener('click', () => { close(); openFile(filtered[i]) })
-                btn.addEventListener('mouseenter', () => {
-                    selectedIdx = i
-                    list.querySelectorAll('.command-palette-item').forEach((b, j) => b.classList.toggle('selected', j === i))
-                })
-            })
-            return filtered
+                </button>`).join('') || '<p class="outline-empty">No matches. Try a different word.</p>'
+            list.scrollTop = 0
         }
-
-        const openFile = async (f) => {
-            const folder = foldersAPI.list().find(fl => fl.id === f.folderId)
-            if (!folder) return
-            this.currentFolder = folder
-            this._openFile(f)
+        const open = i => {
+            const file = rows[i]?.f
+            if (!file) return
+            close()
+            this._openFile(file, foldersAPI.list().find(f => f.id === file.folderId))
         }
-
-        const close = () => overlay.remove()
-        overlay.addEventListener('click', e => { if (e.target === overlay) close() })
-
-        let filteredFiles = renderList()
-        input.addEventListener('input', () => { selectedIdx = 0; filteredFiles = renderList(input.value) })
-        overlay.addEventListener('keydown', e => {
-            if (e.key === 'Escape') { e.stopPropagation(); close() }
-        })
-        input.addEventListener('keydown', e => {
+        list.onclick = e => {
+            const item = e.target.closest('[data-idx]')
+            if (item) open(Number(item.dataset.idx))
+        }
+        input.oninput = refresh
+        overlay.onclick = e => { if (e.target === overlay) close() }
+        overlay.onkeydown = e => {
             if (e.key === 'Escape') { e.stopPropagation(); close(); return }
-            if (e.key === 'ArrowDown') { e.preventDefault(); selectedIdx = (selectedIdx + 1) % filteredFiles.length; renderList(input.value) }
-            if (e.key === 'ArrowUp') { e.preventDefault(); selectedIdx = (selectedIdx - 1 + filteredFiles.length) % filteredFiles.length; renderList(input.value) }
-            if (e.key === 'Enter') { close(); if (filteredFiles[selectedIdx]) openFile(filteredFiles[selectedIdx]) }
+            if (e.target !== input || e.isComposing) return
+            if (e.key === 'Enter') open(selected)
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                e.preventDefault()
+                select(selected + (e.key === 'ArrowUp' ? -1 : 1))
+            }
+        }
+        refresh()
+        cacheReady.then(() => {
+            if (overlay.isConnected) { files = candidates(); refresh() }
         })
         input.focus()
     }
@@ -4894,20 +5040,11 @@ export class ThoughtCollector {
         // Build adjacency map from wikilinks
         const nodes = allFiles.map(f => ({ id: f.id, title: f.title, folderId: f.folderId }))
         const edges = []
-        const titleToId = {}
+        const resolve = noteIndex(allFiles)
         for (const f of allFiles) {
-            titleToId[f.title.toLowerCase()] = f.id
-        }
-        for (const f of allFiles) {
-            const content = f.content || ''
-            const wikiRe = /\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g
-            let match
-            while ((match = wikiRe.exec(content)) !== null) {
-                const target = match[1].trim().toLowerCase()
-                const targetId = titleToId[target]
-                if (targetId && targetId !== f.id) {
-                    edges.push({ from: f.id, to: targetId })
-                }
+            for (const target of parseNote(f.content).links) {
+                const matches = resolve(target, f)
+                if (matches.length === 1 && matches[0].id !== f.id) edges.push({ from: f.id, to: matches[0].id })
             }
         }
 
@@ -4991,7 +5128,7 @@ export class ThoughtCollector {
                 const f = allFiles.find(fi => fi.id === hoveredNode.id)
                 if (f) {
                     const folder = foldersAPI.list().find(fl => fl.id === f.folderId)
-                    if (folder) { this.currentFolder = folder; this._openFile(f) }
+                    if (folder) this._openFile(f, folder)
                 }
             }
         })
@@ -5090,12 +5227,7 @@ export class ThoughtCollector {
         const textarea = this.container.querySelector('#file-content')
         if (!textarea) return
 
-        const lines = textarea.value.split('\n')
-        const headings = []
-        lines.forEach((line, i) => {
-            const match = line.match(/^(#{1,6})\s+(.+)/)
-            if (match) headings.push({ level: match[1].length, text: match[2], lineIndex: i })
-        })
+        const { headings } = parseNote(textarea.value)
 
         if (existing) existing.remove()
         const panel = document.createElement('div')
@@ -5115,7 +5247,7 @@ export class ThoughtCollector {
             </div>
         `
         const editorZone = this.container.querySelector('#editor-zone')
-        if (editorZone) editorZone.appendChild(panel)
+        if (editorZone) editorZone.querySelector('.editor-body').appendChild(panel)
 
         panel.querySelector('.outline-close').addEventListener('click', () => {
             this._outlineOpen = false
@@ -5128,10 +5260,10 @@ export class ThoughtCollector {
                 // heading. Locate the heading in the text as it is now.
                 const idx = parseInt(btn.dataset.idx)
                 const live = textarea.value.split('\n')
-                const at = []
-                live.forEach((line, i) => { if (/^(#{1,6})\s+(.+)/.test(line)) at.push(i) })
-                const lineIndex = at[idx]
+                const lineIndex = parseNote(textarea.value).headings[idx]?.lineIndex
                 if (lineIndex === undefined) return
+                this.container.querySelector(`[data-heading][data-line="${lineIndex}"]`)?.scrollIntoView({ block: 'start' })
+                if (this._isMobile()) { this._outlineOpen = false; panel.remove() }
                 let pos = 0
                 for (let i = 0; i < lineIndex; i++) pos += live[i].length + 1
                 textarea.focus()
@@ -5168,7 +5300,7 @@ export class ThoughtCollector {
             </div>
         `
         const editorZone = this.container.querySelector('#editor-zone')
-        if (editorZone) editorZone.appendChild(panel)
+        if (editorZone) editorZone.querySelector('.editor-body').appendChild(panel)
 
         panel.querySelector('.backlinks-close').addEventListener('click', () => {
             this._backlinksOpen = false
@@ -5180,111 +5312,78 @@ export class ThoughtCollector {
                 if (!folder) return
                 const file = folder.files.find(f => f.id === btn.dataset.fileId)
                 if (!file) return
-                this.currentFolder = folder
-                await this._openFile(file)
+                await this._openFile(file, folder)
             })
         })
     }
 
-    // ── Tag extraction ──────────────────────────────────────────
-    _extractTags(content) {
-        const tags = new Set()
-        const tagRe = /(?:^|\s)#([a-zA-Z][a-zA-Z0-9_/-]*)/g
-        let match
-        while ((match = tagRe.exec(content)) !== null) {
-            tags.add(match[1].toLowerCase())
-        }
-        return [...tags]
+    // ── Internal navigation ────────────────────────────────────
+    _jumpToSection(fragment) {
+        const area = this.container.querySelector('#file-content')
+        const preview = this.container.querySelector('#editor-preview')
+        if (!area || !preview) return
+        const section = noteSection(area.value, fragment)
+        if (!section) { this._toast('Section not found'); return }
+        const pos = area.value.split('\n').slice(0, section.line).reduce((n, s) => n + s.length + 1, 0)
+        area.setSelectionRange(pos, pos)
+        this._scrollTextareaTo(area, pos)
+        const hit = fragment.startsWith('^')
+            ? [...preview.querySelectorAll('[data-block]')].find(el => el.dataset.block.toLowerCase() === fragment.slice(1).toLowerCase())
+            : preview.querySelector(`[data-heading][data-line="${section.line}"]`)
+        hit?.scrollIntoView({ block: 'start' })
     }
 
-    // ── Math normalisation ────────────────────────────────────
-    _normaliseMath(md) {
-        md = md.replace(/^\s*\[\s*\n([\s\S]*?)\n\s*\]\s*$/gm, (_, inner) => `$$${inner.trim()}$$`)
-        md = md.replace(/^\s*\[\s*(.*?\\.*?)\s*\]\s*$/gm, (_, inner) => `$$${inner.trim()}$$`)
-        md = md.replace(/\(([^()]*\\[^()]*)\)/g, (_, inner) => `$${inner.trim()}$`)
-        return md
-    }
-
-    // ── Pre-process markdown for Obsidian features ─────────────
-    _preprocessMarkdown(md) {
-        // Wikilinks: [[note]] → clickable link, [[note|alias]] → alias text
-        md = md.replace(/!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, target, alias) => {
-            return `<div class="embed-block" data-embed="${this._esc(target.trim())}">${alias || target.trim()}</div>`
-        })
-        md = md.replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, target, alias) => {
-            const display = alias || target.trim()
-            return `<a class="wikilink" data-target="${this._esc(target.trim())}">${this._esc(display)}</a>`
-        })
-
-        // Tags: #tag → styled span
-        md = md.replace(/(?:^|\s)#([a-zA-Z][a-zA-Z0-9_/-]*)/g, (match, tag) => {
-            const prefix = match.startsWith(' ') || match.startsWith('\n') ? match[0] : ''
-            return `${prefix}<span class="tag-pill" data-tag="${tag.toLowerCase()}">#${tag}</span>`
-        })
-
-        // Callout blocks: > [!type] title
-        md = md.replace(/^(>\s*)\[!(note|tip|warning|danger|info|abstract|todo|example|quote|bug|success|failure|question)\]\s*(.*)$/gim, (_, prefix, type, title) => {
-            return `${prefix}<div class="callout callout-${type.toLowerCase()}"><div class="callout-title">${type.toUpperCase()}${title ? ': ' + title : ''}</div>`
-        })
-
-        // Highlight ==text== → <mark>text</mark>
-        md = md.replace(/==(.*?)==/g, '<mark>$1</mark>')
-
-        // Footnotes: [^1] → superscript link, [^1]: → definition
-        md = md.replace(/\[\^(\w+)\](?!:)/g, '<sup class="footnote-ref"><a href="#fn-$1" id="fnref-$1">$1</a></sup>')
-        md = md.replace(/^\[\^(\w+)\]:\s*(.+)$/gm, '<div class="footnote" id="fn-$1"><sup>$1</sup> $2 <a href="#fnref-$1" class="footnote-back">&#x21A9;</a></div>')
-
-        return md
-    }
-
-    // The body of an embedded note, fetched at most once per path. Several
-    // blocks (and several repaints) can ask at the same time, so concurrent
-    // callers share one request and the answer goes into the note cache. A
-    // missing file does not: caching '' would make the note look empty to
-    // everything else that reads through the cache.
-    _readEmbedBody(path) {
-        const hit = contentCache.getSync(path)
-        if (hit) return Promise.resolve(hit.content)
-        if (!this._embedReads) this._embedReads = new Map()
-        const inflight = this._embedReads.get(path)
-        if (inflight) return inflight
-        const read = vaultAPI.readFileResult(path).then(({ content, missing }) => {
-            if (!missing) contentCache.set(path, content)
-            return content
-        })
-        this._embedReads.set(path, read)
-        read.catch(() => {}).then(() => this._embedReads.delete(path))
-        return read
-    }
-
-    // ── Render preview with source line tracking ──────────────
-    _renderPreview(previewEl, markdown) {
-        const source = markdown || ''
-
-        // marked is fetched on demand rather than blocking the page load. Until
-        // it lands, show the raw text (never a blank pane) and re-render once
-        // it's there.
-        if (typeof marked === 'undefined') {
-            previewEl.textContent = source
-            ensureMarked().then(ok => {
-                if (ok && previewEl.isConnected) this._renderPreview(previewEl, markdown)
-            })
+    async _followLink(target, from) {
+        const { name, fragment } = splitTarget(target)
+        const matches = noteIndex(this._getAllFiles())(target, from)
+        if (matches.length > 1) { this._showQuickSwitcher(name); return }
+        if (matches.length) {
+            const file = matches[0]
+            if (file.id === this.currentFile.id) {
+                if (fragment) this._jumpToSection(fragment)
+                return
+            }
+            const folder = foldersAPI.list().find(f => f.files.some(x => x.id === file.id))
+            if (folder) this._openFile(file, folder, fragment)
             return
         }
+        if (!name || name.includes('/')) { this._toast('Note not found'); return }
+        const folder = this.currentFolder
+        const ok = await this._showModal({ type: 'confirm', title: 'Create note', message: `Create “${name}” in ${folder.name}?` })
+        if (!ok) return
+        try { await this._openFile(await filesAPI.create(folder.id, name), folder, fragment, true) }
+        catch (err) { this._toast(err.message) }
+    }
 
-        // _mdToHtml runs indent normalization FIRST (on pure markdown, before any
-        // HTML injection), then math + Obsidian preprocessing, then marked.
-        previewEl.innerHTML = this._mdToHtml(source)
+    _renderPreview(previewEl, markdown, from = this.currentFile, depth = 0) {
+        const source = markdown || ''
+        if (!depth) this._previewSource = source
+        const docId = depth ? crypto.randomUUID() : undefined
+        // A task toggle or a keystroke rebuilds the preview. Keep the reader's
+        // folds unless the title or the author's default (+/-) changed.
+        const folds = () => Array.from(previewEl.querySelectorAll('details'))
+            .filter(el => !el.closest('.embed-block'))
+        const previous = depth ? [] : folds()
+        previewEl.innerHTML = this._mdToHtml(source, docId)
+        if (!depth) folds().forEach((el, index) => {
+            const old = previous[index]
+            el.dataset.initialOpen = String(el.open)
+            if (old?.dataset.initialOpen === el.dataset.initialOpen &&
+                old.querySelector('summary')?.textContent === el.querySelector('summary')?.textContent) {
+                el.open = old.open
+            }
+        })
 
         // Make checkboxes interactive (GFM task lists)
         previewEl.querySelectorAll('input[type="checkbox"]').forEach(cb => {
+            if (depth || !cb.hasAttribute('data-task-line')) { cb.disabled = true; return }
             cb.removeAttribute('disabled')
             cb.style.cursor = 'pointer'
             // Wrap the item's own text so a completed task can be struck
             // through without the line also running across its sub-tasks —
             // text-decoration inherits and a descendant cannot cancel it, so
             // the only way to scope it is to give the text its own element.
-            // In a loose list marked wraps the item in a <p>, so the checkbox's
+            // In a loose list Markdown wraps the item in a <p>, so the checkbox's
             // parent is that <p> rather than the <li>. Wrap inside whichever it is.
             const host = cb.parentElement
             if (!host || !/^(LI|P)$/.test(host.tagName)) return
@@ -5311,9 +5410,7 @@ export class ThoughtCollector {
         const toHighlight = []
         let hasMermaid = false
         previewEl.querySelectorAll('pre code').forEach(block => {
-            const text = block.textContent.trim()
-            if (block.className.includes('language-mermaid') || text.startsWith('graph ')
-                || text.startsWith('sequenceDiagram') || text.startsWith('flowchart')) {
+            if (block.classList.contains('language-mermaid')) {
                 const mermaidDiv = document.createElement('div')
                 mermaidDiv.className = 'mermaid'
                 mermaidDiv.textContent = block.textContent
@@ -5327,11 +5424,12 @@ export class ThoughtCollector {
         // Syntax highlighting — highlight.js is only fetched for a note that
         // actually has code in it.
         if (toHighlight.length) {
-            const highlight = () => toHighlight.forEach(b => {
-                if (b.isConnected) window.hljs.highlightElement(b)
-            })
-            if (window.hljs) highlight()
-            else ensureHljs().then(ok => { if (ok && previewEl.isConnected) highlight() })
+            import('highlight.js/lib/common').then(({ default: hljs }) => {
+                for (const block of toHighlight) {
+                    const lang = block.className.match(/language-([\w+-]+)/)?.[1]
+                    if (block.isConnected && lang && hljs.getLanguage(lang)) hljs.highlightElement(block)
+                }
+            }).catch(() => {})
         }
 
         // Mermaid is the heaviest library of the lot; a note without a diagram
@@ -5339,103 +5437,67 @@ export class ThoughtCollector {
         if (hasMermaid) {
             const runMermaid = () => {
                 try {
-                    window.mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict' })
-                    window.mermaid.run({ nodes: previewEl.querySelectorAll('.mermaid') })
+                    window.mermaid.initialize({ startOnLoad: false, theme: 'neutral', securityLevel: 'strict' })
+                    window.mermaid.run({ nodes: previewEl.querySelectorAll('.mermaid:not([data-processed])') }).catch(() => {})
                 } catch { /* mermaid parse errors are non-fatal */ }
             }
             if (window.mermaid) runMermaid()
             else ensureMermaid().then(ok => { if (ok && previewEl.isConnected) runMermaid() })
         }
 
-        // Wikilink click handling
         previewEl.querySelectorAll('.wikilink').forEach(link => {
-            link.addEventListener('click', (e) => {
+            link.addEventListener('click', e => {
                 e.preventDefault()
-                const target = link.dataset.target
-                const file = this._findFileByTitle(target)
-                if (file) {
-                    const folder = foldersAPI.list().find(f => f.id === file.folderId)
-                    if (folder) {
-                        this.currentFolder = folder
-                        this._openFile(file)
-                    }
-                } else {
-                    // Offer to create the note
-                    this._showModal({ type: 'confirm', title: 'CREATE NOTE', message: `"${target}" doesn't exist. Create it?` })
-                        .then(ok => {
-                            if (!ok || !this.currentFolder) return
-                            filesAPI.create(this.currentFolder.id, target)
-                                .then(newFile => {
-                                    this.currentFolder = foldersAPI.list().find(f => f.id === this.currentFolder.id)
-                                    this._openFile(newFile)
-                                })
-                                .catch(err => this._toast(`Error: ${err.message}`))
-                        })
-                }
+                this._followLink(link.dataset.target, from)
             })
         })
-
-        // Tag click handling
+        previewEl.querySelectorAll('.footnote-ref a, .footnote-backref').forEach(link => {
+            link.addEventListener('click', e => {
+                e.preventDefault()
+                const id = link.getAttribute('href').slice(1)
+                previewEl.querySelector('#' + CSS.escape(id))?.scrollIntoView({ block: 'center' })
+            })
+        })
         previewEl.querySelectorAll('.tag-pill').forEach(tag => {
-            tag.addEventListener('click', () => {
-                this._searchByTag(tag.dataset.tag)
-            })
+            tag.addEventListener('click', () => this._searchByTag(tag.dataset.tag))
         })
 
-        // Handle embeds - load referenced note content inline
-        previewEl.querySelectorAll('.embed-block').forEach(async (block) => {
-            const target = block.dataset.embed
-            const file = this._findFileByTitle(target)
-            if (file) {
-                try {
-                    // `file.content` is already read through the note cache, so
-                    // only a note this browser has never held needs the network.
-                    // Gating on `contentLoaded` instead meant every repaint — one
-                    // per typing pause — re-downloaded the embedded note.
-                    let content = file.content || ''
-                    if (!content && file.path) content = await this._readEmbedBody(file.path)
-                    // A later repaint may have replaced this block while the read
-                    // was in flight; painting into the detached node is what made
-                    // embeds flicker between placeholder and content while typing.
-                    if (!block.isConnected) return
-                    const embedHtml = typeof marked !== 'undefined' ? this._mdToHtml(content) : content
-                    block.innerHTML = `<div class="embed-content"><div class="embed-title">${this._esc(file.title)}</div>${embedHtml}</div>`
-                } catch {
-                    block.innerHTML = `<div class="embed-error">Could not load: ${this._esc(target)}</div>`
+        const embeds = previewEl.querySelectorAll('.embed-block')
+        if (embeds.length) {
+            const resolve = noteIndex(this._getAllFiles())
+            embeds.forEach(async block => {
+                const target = block.dataset.embed
+                const matches = resolve(target, from)
+                if (depth || matches.length !== 1) {
+                    block.textContent = depth ? target : matches.length ? `Choose a note · ${target}` : `Note not found · ${target}`
+                    block.onclick = () => this._followLink(target, from)
+                    return
                 }
-            } else {
-                block.innerHTML = `<div class="embed-error">Note not found: ${this._esc(target)}</div>`
-            }
-        })
-
-        // Render math with KaTeX — fetched only for notes that contain math.
-        // Gate on the NORMALISED text, not the raw source: _normaliseMath turns
-        // pasted `[ \frac{a}{b} ]` and `(x \le y)` into real $-delimiters, and
-        // testing the source would miss those and never load KaTeX for them.
-        if (needsMath(this._normaliseMath(source))) {
-            const runMath = () => window.renderMathInElement(previewEl, {
-                delimiters: [
-                    { left: '$$', right: '$$', display: true },
-                    { left: '$',  right: '$',  display: false },
-                    { left: '\\[', right: '\\]', display: true },
-                    { left: '\\(', right: '\\)', display: false },
-                ],
-                throwOnError: false,
-                ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
+                const file = matches[0]
+                try {
+                    const content = file.id === from.id ? source : await filesAPI.readEmbed(file.path)
+                    if (!block.isConnected) return
+                    const section = noteSection(content, splitTarget(target).fragment)
+                    if (!section) { block.textContent = `Section not found · ${target}`; return }
+                    block.innerHTML = `<button class="embed-title">${this._esc(file.title)}</button><span class="embed-content"></span>`
+                    block.firstElementChild.onclick = () => this._followLink(target, from)
+                    this._renderPreview(block.lastElementChild, section.source, file, depth + 1)
+                } catch { block.textContent = `Could not load · ${target}` }
             })
-            if (window.renderMathInElement) runMath()
-            else ensureKatex().then(ok => { if (ok && previewEl.isConnected) runMath() })
         }
+        const equations = previewEl.querySelectorAll('.note-math')
+        if (equations.length) Promise.all([import('katex'), import('katex/dist/katex.min.css')])
+            .then(([{ default: katex }]) => {
+                for (const el of equations) {
+                    if (el.isConnected) katex.render(el.textContent, el, {
+                        displayMode: el.dataset.display === 'true', throwOnError: false, trust: false,
+                    })
+                }
+            }).catch(() => {})
     }
 
-    // ── Search by tag ───────────────────────────────────────────
     _searchByTag(tag) {
-        const allFiles = this._getAllFiles()
-        const matching = allFiles.filter(f => {
-            const content = f.content || ''
-            const tagRe = new RegExp(`(?:^|\\s)#${tag}(?:\\s|$)`, 'im')
-            return tagRe.test(content)
-        })
+        const matching = this._getAllFiles().filter(f => parseNote(f.content).tags.has(tag))
 
         const overlay = document.createElement('div')
         overlay.className = 'modal-overlay command-palette-overlay'
@@ -5469,8 +5531,7 @@ export class ThoughtCollector {
                 if (!folder) return
                 const file = folder.files.find(f => f.id === btn.dataset.fileId)
                 if (!file) return
-                this.currentFolder = folder
-                this._openFile(file)
+                this._openFile(file, folder)
             })
         })
     }
@@ -5478,7 +5539,7 @@ export class ThoughtCollector {
     _setEditorMode(mode, editorZone) {
         if (mode === 'split' && this._isMobile()) mode = 'edit'
         this.editorMode = mode
-        localStorage.setItem(EDITOR_MODE_KEY, mode)
+        if (!this._isMobile() || !editorZone) localStorage.setItem(EDITOR_MODE_KEY, mode)
         if (!editorZone) return
         editorZone.dataset.mode = mode
         editorZone.querySelectorAll('.mode-btn').forEach(btn => {
@@ -5486,7 +5547,7 @@ export class ThoughtCollector {
             btn.classList.toggle('active', active)
             btn.setAttribute('aria-pressed', String(active))
         })
-        if (mode === 'preview') {
+        if (mode !== 'edit') {
             const contentArea = editorZone.querySelector('#file-content')
             const preview = editorZone.querySelector('#editor-preview')
             if (contentArea && preview) this._renderPreview(preview, contentArea.value)
@@ -5497,31 +5558,31 @@ export class ThoughtCollector {
         }
     }
 
-    // ── Saving indicator (non-blocking) ─────────────────────────
-    _showSavingOverlay() {
-        // A chained save starts the moment the previous one settles, while the
-        // old node is still fading out on its removal timer. Reusing the node
-        // without cancelling that timer let the second save's overlay vanish
-        // 200ms in, leaving no indicator while the write was still running.
-        clearTimeout(this._savingOverlayTimer)
-        const existing = document.getElementById('saving-overlay')
-        if (existing) { existing.classList.add('visible'); return }
-        const el = document.createElement('div')
-        el.id = 'saving-overlay'
-        el.className = 'saving-indicator'
-        el.setAttribute('role', 'status')
-        el.setAttribute('aria-live', 'polite')
-        el.innerHTML = '<span class="saving-label">Saving...</span>'
-        document.body.appendChild(el)
-        this._savingOverlayTimer = setTimeout(() => el.classList.add('visible'), 10)
-    }
-
-    _hideSavingOverlay() {
-        clearTimeout(this._savingOverlayTimer)
-        const el = document.getElementById('saving-overlay')
-        if (!el) return
-        el.classList.remove('visible')
-        this._savingOverlayTimer = setTimeout(() => el.remove(), 200)
+    // Navigation is committed only after the outgoing note has a durable
+    // copy. Cancel, an invalid title or a failed queue write keeps it open.
+    async _leaveEditor() {
+        const area = this.container.querySelector('#file-content')
+        if (!area) return true
+        // A body-only upload is already durable in the per-path queue.
+        // A rename must finish copy/verification before we can leave.
+        const parked = () => !isGuest && !this._savingTitle && this.currentFile &&
+            this.container.querySelector('#file-title')?.value === this.currentFile.title &&
+            offlineQueue.contains(this.currentFile.path, area.value)
+        if (this._savePromise && parked()) { this.editorDirty = false; return true }
+        if (this._savePromise) await this._savePromise
+        if (!area.isConnected) return false
+        if (!this.editorDirty) return true
+        if (!this.autosave) {
+            const ok = await this._showModal({
+                title: 'Unsaved changes', message: `Save “${this.currentFile.title}” before leaving?`,
+                confirmLabel: 'Save and continue',
+            })
+            if (!ok || !area.isConnected) return false
+        }
+        const upload = this._saveCurrent()
+        if (parked()) { this.editorDirty = false; return true }
+        await upload
+        return area.isConnected && !this.editorDirty
     }
 
     // ── Progress toast ────────────────────────────────────────
@@ -5627,7 +5688,7 @@ export class ThoughtCollector {
     // `danger` styles the primary button as destructive. It used to be set on
     // every confirm dialog, which made it mean nothing — an irreversible delete
     // looked exactly like "leave without saving?".
-    _showModal({ type = 'confirm', title = '', message = '', placeholder = '', defaultValue = '', danger = false } = {}) {
+    _showModal({ type = 'confirm', title = '', message = '', placeholder = '', defaultValue = '', danger = false, folders, selected, confirmLabel = 'OK', inputMode = 'text' } = {}) {
         return new Promise((resolve) => {
             const overlay = document.createElement('div')
             overlay.className = 'modal-overlay'
@@ -5640,10 +5701,13 @@ export class ThoughtCollector {
                     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title">
                         <div class="modal-title" id="modal-title">${safeTitle}</div>
                         <label class="sr-only" for="modal-input">${safeTitle || 'Value'}</label>
-                        <input class="modal-input" id="modal-input" type="text" maxlength="200" placeholder="${safePlaceholder}" />
+                        <input class="modal-input" id="modal-input" type="text" maxlength="200" placeholder="${safePlaceholder}" aria-label="${safePlaceholder}" />
+                        ${folders ? `<label class="destination">Folder
+                            <select id="note-destination">${folders.map(f => `<option value="${f.id}" ${f === selected ? 'selected' : ''}>${this._esc(f.path)}</option>`).join('') || '<option value="">Notes (new folder)</option>'}</select>
+                        </label>` : ''}
                         <div class="modal-actions">
-                            <button class="modal-btn modal-cancel">CANCEL</button>
-                            <button class="modal-btn modal-confirm">OK</button>
+                            <button class="modal-btn modal-cancel">Cancel</button>
+                            <button class="modal-btn modal-confirm">${folders ? 'Create note' : this._esc(confirmLabel)}</button>
                         </div>
                     </div>`
                 document.body.appendChild(overlay)
@@ -5651,10 +5715,18 @@ export class ThoughtCollector {
                 // Set rather than interpolated: a name carrying a quote would be
                 // cut off at that quote on its way through the attribute, and the
                 // truncated remainder is what OK writes back.
+                input.inputMode = inputMode
                 input.value = defaultValue == null ? '' : String(defaultValue)
                 const release = this._trapModal(overlay, () => cancel())
                 input.focus(); input.select()
-                const confirm = () => { const v = input.value.trim(); release(); overlay.remove(); resolve(v || null) }
+                const confirm = () => {
+                    const title = input.value.trim()
+                    if (!title) { input.focus(); return }
+                    const folderId = overlay.querySelector('#note-destination')?.value
+                    release()
+                    overlay.remove()
+                    resolve(folders ? { title, folderId } : title)
+                }
                 const cancel  = () => { release(); overlay.remove(); resolve(null) }
                 overlay.querySelector('.modal-confirm').addEventListener('click', confirm)
                 overlay.querySelector('.modal-cancel').addEventListener('click', cancel)
@@ -5672,8 +5744,8 @@ export class ThoughtCollector {
                         <div class="modal-title" id="modal-title">${safeTitle}</div>
                         ${message ? `<div class="modal-message" id="modal-message">${safeMessage}</div>` : ''}
                         <div class="modal-actions">
-                            <button class="modal-btn modal-cancel">CANCEL</button>
-                            <button class="modal-btn modal-confirm${danger ? ' danger' : ''}">OK</button>
+                            <button class="modal-btn modal-cancel">Cancel</button>
+                            <button class="modal-btn modal-confirm${danger ? ' danger' : ''}">${confirmLabel}</button>
                         </div>
                     </div>`
                 document.body.appendChild(overlay)
@@ -5686,7 +5758,7 @@ export class ThoughtCollector {
                 overlay.setAttribute('tabindex', '-1')
                 overlay.focus()
                 overlay.addEventListener('keydown', e => {
-                    if (e.key === 'Enter') yes()
+                    if (e.key === 'Enter' && e.target === overlay) yes()
                     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); no() }
                 })
             }

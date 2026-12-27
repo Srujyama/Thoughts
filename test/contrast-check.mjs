@@ -1,9 +1,9 @@
 // Theme contrast auditor.
 //
-// src/style.css carries nine themes as [data-theme="..."] blocks of custom
+// The theme stylesheets carry themes as [data-theme="..."] blocks of custom
 // properties, and most interactive rules set colours through var() chains. That
 // makes it very easy to ship a hover state that is perfectly readable in the
-// theme you happened to be looking at and invisible in the other eight. This
+// theme you happened to be looking at and invisible in the others. This
 // resolves every var() chain per theme, alpha-composites translucent layers
 // over what they actually sit on, and reports the WCAG 2.1 contrast ratio.
 //
@@ -17,7 +17,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const CSS = fs.readFileSync(path.join(here, '..', 'src', 'style.css'), 'utf8')
+const CSS = ['style.css', 'editions.css']
+    .map(file => fs.readFileSync(path.join(here, '..', 'src', file), 'utf8')).join('\n')
 
 const args = process.argv.slice(2)
 const SHOW_ALL = args.includes('--all')
